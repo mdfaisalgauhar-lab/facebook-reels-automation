@@ -95,9 +95,9 @@ def build_video(topic):
 
     with open(OUT / "scenes.txt", "w") as file:
         for scene in scenes:
-            file.write(f"file '{scene.resolve()}'\n")
-            file.write(f"duration {each:.2f}\n")
-        file.write(f"file '{scenes[-1].resolve()}'\n")
+            f.write(f"file '{scene.resolve()}'\n")
+            f.write(f"duration {each:.2f}\n")
+        f.write(f"file '{scenes[-1].resolve()}'\n")
 
     subprocess.run([
         "ffmpeg", "-y",
