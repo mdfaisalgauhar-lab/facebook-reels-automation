@@ -19,10 +19,16 @@ GOLD = (244, 194, 92)
 WHITE = (250, 250, 246)
 MUTED = (160, 178, 205)
 
-# Existing female Hindi neural voice. Rate/pitch are kept close to natural.
 VOICE = "hi-IN-SwaraNeural"
 VOICE_RATE = "-3%"
 VOICE_PITCH = "+0Hz"
+
+# Keep every text element inside the gold frame with a safe margin.
+SIDE_MARGIN = 110
+MAX_TEXT_WIDTH = W - (SIDE_MARGIN * 2)
+MAX_TEXT_HEIGHT = 900
+MIN_FONT_SIZE = 42
+MAX_FONT_SIZE = 72
 
 
 def run(command):
@@ -54,16 +60,72 @@ def get_font(size):
 
 
 def split_sentences(narration):
-    # Keep punctuation with the sentence that is spoken.
     pieces = re.split(r"(?<=[.!?।])\s+", narration.strip())
     return [piece.strip() for piece in pieces if piece.strip()]
+
+
+def wrap_by_pixel_width(draw, text, font, max_width):
+    """Wrap text using measured pixel width, not a fixed character count."""
+    words = text.upper().split()
+    lines = []
+    current = ""
+
+    for word in words:
+        candidate = word if not current else current + " " + word
+        box = draw.textbbox((0, 0), candidate, font=font)
+        if box[2] - box[0] <= max_width:
+            current = candidate
+        else:
+            if current:
+                lines.append(current)
+            # A single unusually long word is split safely by characters.
+            if draw.textbbox((0, 0), word, font=font)[2] <= max_width:
+                current = word
+            else:
+                piece = ""
+                for char in word:
+                    test = piece + char
+                    if draw.textbbox((0, 0), test, font=font)[2] <= max_width:
+                        piece = test
+                    else:
+                        if piece:
+                            lines.append(piece)
+                        piece = char
+                current = piece
+
+    if current:
+        lines.append(current)
+    return lines
+
+
+def fit_text(draw, sentence):
+    """Choose the largest font that fits both width and height limits."""
+    for size in range(MAX_FONT_SIZE, MIN_FONT_SIZE - 1, -2):
+        font = get_font(size)
+        lines = wrap_by_pixel_width(draw, sentence, font, MAX_TEXT_WIDTH)
+        boxes = [draw.textbbox((0, 0), line, font=font) for line in lines]
+        heights = [box[3] - box[1] for box in boxes]
+        gap = max(18, int(size * 0.42))
+        total_height = sum(heights) + gap * max(0, len(lines) - 1)
+        widest = max((box[2] - box[0] for box in boxes), default=0)
+
+        if widest <= MAX_TEXT_WIDTH and total_height <= MAX_TEXT_HEIGHT:
+            return font, lines, boxes, heights, gap, total_height
+
+    font = get_font(MIN_FONT_SIZE)
+    lines = wrap_by_pixel_width(draw, sentence, font, MAX_TEXT_WIDTH)
+    boxes = [draw.textbbox((0, 0), line, font=font) for line in lines]
+    heights = [box[3] - box[1] for box in boxes]
+    gap = 18
+    total_height = sum(heights) + gap * max(0, len(lines) - 1)
+    return font, lines, boxes, heights, gap, total_height
 
 
 def create_scene(sentence, index, total):
     image = Image.new("RGB", (W, H), BG)
     draw = ImageDraw.Draw(image)
 
-    # Subtle decorative rings and framed layout.
+    # Decorative rings and original navy/gold frame.
     draw.ellipse((720, -180, 1280, 380), outline=(34, 52, 82), width=9)
     draw.ellipse((-250, 1500, 390, 2140), outline=(34, 52, 82), width=9)
     draw.rounded_rectangle(
@@ -76,18 +138,15 @@ def create_scene(sentence, index, total):
         font=get_font(25), fill=MUTED
     )
 
-    # Wrap by character count so the complete spoken sentence remains readable.
-    lines = textwrap.wrap(sentence.upper(), width=21)
-    font = get_font(72)
-    line_boxes = [draw.textbbox((0, 0), line, font=font) for line in lines]
-    line_heights = [box[3] - box[1] for box in line_boxes]
-    gap = 34
-    block_height = sum(line_heights) + gap * max(0, len(lines) - 1)
+    # Pixel-based wrapping prevents captions from crossing screen edges.
+    font, lines, boxes, heights, gap, block_height = fit_text(draw, sentence)
     y = (H - block_height) // 2
 
-    for line, box, line_height in zip(lines, line_boxes, line_heights):
+    for line, box, line_height in zip(lines, boxes, heights):
         line_width = box[2] - box[0]
         x = (W - line_width) // 2
+        # Final safety clamp in case a font has unusual side bearings.
+        x = max(SIDE_MARGIN, min(x, W - SIDE_MARGIN - line_width))
         draw.text((x, y), line, font=font, fill=WHITE)
         y += line_height + gap
 
@@ -122,10 +181,7 @@ def build_video(topic):
 
     audio_parts = []
     video_parts = []
-    scene_paths = []
 
-    # Each sentence gets its own voice file. Its measured audio duration is
-    # used for the matching caption card, avoiding estimated word-count timing.
     for index, sentence in enumerate(sentences, start=1):
         mp3_path = OUT / f"sentence_{index:02d}.mp3"
         wav_path = OUT / f"sentence_{index:02d}.wav"
@@ -137,11 +193,9 @@ def build_video(topic):
         ])
 
         duration = get_duration(wav_path)
-        audio_parts.append((wav_path, duration))
+        audio_parts.append(wav_path)
 
         scene_path = create_scene(sentence, index, len(sentences))
-        scene_paths.append(scene_path)
-
         clip_path = OUT / f"clip_{index:02d}.mp4"
         run([
             "ffmpeg", "-y",
@@ -157,10 +211,10 @@ def build_video(topic):
         ])
         video_parts.append(clip_path)
 
-    # Join audio sentence files in narration order.
+    # Join sentence audio in narration order.
     audio_list = OUT / "audio_list.txt"
     with audio_list.open("w", encoding="utf-8") as handle:
-        for wav_path, _ in audio_parts:
+        for wav_path in audio_parts:
             handle.write(f"file '{wav_path.resolve()}'\n")
 
     joined_audio = OUT / "voice.wav"
@@ -169,7 +223,7 @@ def build_video(topic):
         "-i", str(audio_list), "-c", "copy", str(joined_audio)
     ])
 
-    # Join the matching animated sentence clips.
+    # Join matching sentence cards.
     video_list = OUT / "video_list.txt"
     with video_list.open("w", encoding="utf-8") as handle:
         for clip_path in video_parts:
@@ -192,7 +246,6 @@ def build_video(topic):
         str(final_video),
     ])
 
-    # Keep a complete text caption file for the social post.
     (OUT / "caption.txt").write_text(
         narration + "\n\n" + topic["caption"] +
         "\nSource: " + topic["source"],
