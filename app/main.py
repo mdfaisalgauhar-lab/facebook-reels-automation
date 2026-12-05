@@ -1,6 +1,5 @@
-import re 
-import os
 import asyncio
+import re
 import subprocess
 import textwrap
 from pathlib import Path
@@ -10,132 +9,205 @@ import edge_tts
 
 from content import TOPICS
 
+# Output files are saved inside app/output/
 OUT = Path("output")
 OUT.mkdir(exist_ok=True)
 
 W, H = 1080, 1920
-BG = (12, 20, 42)
-GOLD = (232, 190, 105)
-WHITE = (250, 250, 245)
+BG = (10, 18, 38)
+GOLD = (244, 194, 92)
+WHITE = (250, 250, 246)
+MUTED = (160, 178, 205)
+
+# Existing female Hindi neural voice. Rate/pitch are kept close to natural.
+VOICE = "hi-IN-SwaraNeural"
+VOICE_RATE = "-3%"
+VOICE_PITCH = "+0Hz"
+
+
+def run(command):
+    subprocess.run(command, check=True)
+
+
+def get_duration(path):
+    result = subprocess.check_output(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(path),
+        ],
+        text=True,
+    )
+    return float(result.strip())
+
 
 def get_font(size):
-    paths = [
+    candidates = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf"
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
     ]
-    for path in paths:
-        if Path(path).exists():
-            return ImageFont.truetype(path, size)
+    for candidate in candidates:
+        if Path(candidate).exists():
+            return ImageFont.truetype(candidate, size)
     return ImageFont.load_default()
 
-def create_scene(text, number):
+
+def split_sentences(narration):
+    # Keep punctuation with the sentence that is spoken.
+    pieces = re.split(r"(?<=[.!?।])\s+", narration.strip())
+    return [piece.strip() for piece in pieces if piece.strip()]
+
+
+def create_scene(sentence, index, total):
     image = Image.new("RGB", (W, H), BG)
     draw = ImageDraw.Draw(image)
 
+    # Subtle decorative rings and framed layout.
+    draw.ellipse((720, -180, 1280, 380), outline=(34, 52, 82), width=9)
+    draw.ellipse((-250, 1500, 390, 2140), outline=(34, 52, 82), width=9)
     draw.rounded_rectangle(
-        (65, 150, 1015, 1770),
-        radius=45, outline=GOLD, width=5
+        (58, 120, 1022, 1800), radius=48, outline=GOLD, width=4
     )
 
+    draw.text((105, 205), "MIND UNLOCKED", font=get_font(48), fill=GOLD)
     draw.text(
-        (105, 230), "MIND UNLOCKED",
-        font=get_font(48), fill=GOLD
+        (105, 285), "PSYCHOLOGY  •  MIND FACTS",
+        font=get_font(25), fill=MUTED
     )
 
-    lines = textwrap.wrap(text.upper(), width=18)
-    font = get_font(85)
-    heights = [
-        draw.textbbox((0, 0), line, font=font)[3]
-        for line in lines
-    ]
+    # Wrap by character count so the complete spoken sentence remains readable.
+    lines = textwrap.wrap(sentence.upper(), width=21)
+    font = get_font(72)
+    line_boxes = [draw.textbbox((0, 0), line, font=font) for line in lines]
+    line_heights = [box[3] - box[1] for box in line_boxes]
+    gap = 34
+    block_height = sum(line_heights) + gap * max(0, len(lines) - 1)
+    y = (H - block_height) // 2
 
-    y = (H - sum(heights) - 30 * len(lines)) // 2
-
-    for line, height in zip(lines, heights):
-        box = draw.textbbox((0, 0), line, font=font)
-        x = (W - (box[2] - box[0])) // 2
+    for line, box, line_height in zip(lines, line_boxes, line_heights):
+        line_width = box[2] - box[0]
+        x = (W - line_width) // 2
         draw.text((x, y), line, font=font, fill=WHITE)
-        y += height + 30
+        y += line_height + gap
 
+    draw.rounded_rectangle(
+        (105, 1600, 975, 1685), radius=30, fill=(22, 36, 62)
+    )
     draw.text(
-        (105, 1650), f"PSYCHOLOGY | FACTS | {number}/5",
+        (145, 1622), f"FACT {index:02d}  /  {total:02d}",
         font=get_font(28), fill=GOLD
     )
 
-    path = OUT / f"scene_{number}.png"
-    image.save(path)
-    return path
+    image_path = OUT / f"scene_{index:02d}.png"
+    image.save(image_path)
+    return image_path
 
-async def create_voice(text):
-    voice = edge_tts.Communicate(
-        text,
-        "hi-IN-SwaraNeural",
-        rate="-8%",
-        pitch="-2Hz"
+
+async def create_voice(sentence, output_path):
+    communicator = edge_tts.Communicate(
+        sentence,
+        VOICE,
+        rate=VOICE_RATE,
+        pitch=VOICE_PITCH,
     )
-    await voice.save(str(OUT / "voice.mp3"))
+    await communicator.save(str(output_path))
+
 
 def build_video(topic):
     narration = topic["narration"].strip()
+    sentences = split_sentences(narration)
+    if not sentences:
+        raise ValueError("The selected topic has no narration sentences.")
 
-    # Split narration into spoken sentences
-    captions = [
-        part.strip()
-        for part in re.split(r"(?<=[.!?।])\s+", narration)
-        if part.strip()
-    ]
+    audio_parts = []
+    video_parts = []
+    scene_paths = []
 
-    asyncio.run(create_voice(narration))
-    audio = OUT / "voice.mp3"
+    # Each sentence gets its own voice file. Its measured audio duration is
+    # used for the matching caption card, avoiding estimated word-count timing.
+    for index, sentence in enumerate(sentences, start=1):
+        mp3_path = OUT / f"sentence_{index:02d}.mp3"
+        wav_path = OUT / f"sentence_{index:02d}.wav"
 
-    duration = float(subprocess.check_output([
-        "ffprobe", "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        str(audio)
-    ], text=True).strip())
+        asyncio.run(create_voice(sentence, mp3_path))
+        run([
+            "ffmpeg", "-y", "-i", str(mp3_path),
+            "-ar", "48000", "-ac", "2", str(wav_path)
+        ])
 
-    scenes = [
-        create_scene(text, i + 1)
-        for i, text in enumerate(captions)
-    ]
+        duration = get_duration(wav_path)
+        audio_parts.append((wav_path, duration))
 
-    weights = [max(1, len(text.split())) for text in captions]
-    total = sum(weights)
-    durations = [
-        duration * weight / total
-        for weight in weights
-    ]
+        scene_path = create_scene(sentence, index, len(sentences))
+        scene_paths.append(scene_path)
 
-    with open(OUT / "scenes.txt", "w") as file:
-        for scene, seconds in zip(scenes, durations):
-            file.write(f"file '{scene.resolve()}'\n")
-            file.write(f"duration {seconds:.3f}\n")
-        file.write(f"file '{scenes[-1].resolve()}'\n")
+        clip_path = OUT / f"clip_{index:02d}.mp4"
+        run([
+            "ffmpeg", "-y",
+            "-loop", "1", "-i", str(scene_path),
+            "-t", f"{duration:.3f}",
+            "-vf",
+            "zoompan=z='min(zoom+0.00035,1.05)':d=1:"
+            "s=1080x1920:fps=30,format=yuv420p",
+            "-r", "30", "-an",
+            "-c:v", "libx264", "-preset", "veryfast",
+            "-pix_fmt", "yuv420p",
+            str(clip_path),
+        ])
+        video_parts.append(clip_path)
 
-    subprocess.run([
+    # Join audio sentence files in narration order.
+    audio_list = OUT / "audio_list.txt"
+    with audio_list.open("w", encoding="utf-8") as handle:
+        for wav_path, _ in audio_parts:
+            handle.write(f"file '{wav_path.resolve()}'\n")
+
+    joined_audio = OUT / "voice.wav"
+    run([
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+        "-i", str(audio_list), "-c", "copy", str(joined_audio)
+    ])
+
+    # Join the matching animated sentence clips.
+    video_list = OUT / "video_list.txt"
+    with video_list.open("w", encoding="utf-8") as handle:
+        for clip_path in video_parts:
+            handle.write(f"file '{clip_path.resolve()}'\n")
+
+    silent_video = OUT / "silent_video.mp4"
+    run([
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+        "-i", str(video_list), "-c", "copy", str(silent_video)
+    ])
+
+    final_video = OUT / "reel.mp4"
+    run([
         "ffmpeg", "-y",
-        "-f", "concat", "-safe", "0",
-        "-i", str(OUT / "scenes.txt"),
-        "-i", str(audio),
-        "-vf", "scale=1080:1920,fps=30,format=yuv420p",
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-c:a", "aac",
-        "-shortest",
-        "-movflags", "+faststart",
-        str(OUT / "reel.mp4")
-    ], check=True)
+        "-i", str(silent_video),
+        "-i", str(joined_audio),
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "copy", "-c:a", "aac",
+        "-shortest", "-movflags", "+faststart",
+        str(final_video),
+    ])
 
+    # Keep a complete text caption file for the social post.
     (OUT / "caption.txt").write_text(
         narration + "\n\n" + topic["caption"] +
         "\nSource: " + topic["source"],
-        encoding="utf-8"
+        encoding="utf-8",
     )
+
+    print(f"Created {final_video} with {len(sentences)} sentence-matched cards.")
+    print(f"Female voice: {VOICE} ({VOICE_RATE}, {VOICE_PITCH})")
+
 
 if __name__ == "__main__":
     import random
+
     topic = random.choice(TOPICS)
     print("Creating:", topic["title"])
     build_video(topic)
     print("Preview created successfully!")
+    
