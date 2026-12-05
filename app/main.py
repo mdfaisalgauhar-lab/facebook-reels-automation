@@ -70,7 +70,8 @@ async def create_voice(text):
     voice = edge_tts.Communicate(
         text,
         "hi-IN-SwaraNeural",
-        rate="+3%"
+        rate="-8%",
+        pitch="-2Hz"
     )
     await voice.save(str(OUT / "voice.mp3"))
 
