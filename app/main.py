@@ -76,13 +76,16 @@ async def create_voice(text):
     await voice.save(str(OUT / "voice.mp3"))
 
 def build_video(topic):
-    asyncio.run(create_voice(topic["narration"]))
+    narration = topic["narration"].strip()
 
-    scenes = [
-        create_scene(text, i + 1)
-        for i, text in enumerate(topic["scenes"])
+    # Split narration into spoken sentences
+    captions = [
+        part.strip()
+        for part in re.split(r"(?<=[.!?।])\s+", narration)
+        if part.strip()
     ]
 
+    asyncio.run(create_voice(narration))
     audio = OUT / "voice.mp3"
 
     duration = float(subprocess.check_output([
@@ -92,12 +95,22 @@ def build_video(topic):
         str(audio)
     ], text=True).strip())
 
-    each = (duration + 1) / len(scenes)
+    scenes = [
+        create_scene(text, i + 1)
+        for i, text in enumerate(captions)
+    ]
+
+    weights = [max(1, len(text.split())) for text in captions]
+    total = sum(weights)
+    durations = [
+        duration * weight / total
+        for weight in weights
+    ]
 
     with open(OUT / "scenes.txt", "w") as file:
-        for scene in scenes:
+        for scene, seconds in zip(scenes, durations):
             file.write(f"file '{scene.resolve()}'\n")
-            file.write(f"duration {each:.2f}\n")
+            file.write(f"duration {seconds:.3f}\n")
         file.write(f"file '{scenes[-1].resolve()}'\n")
 
     subprocess.run([
@@ -115,7 +128,8 @@ def build_video(topic):
     ], check=True)
 
     (OUT / "caption.txt").write_text(
-        topic["caption"] + "\nSource: " + topic["source"],
+        narration + "\n\n" + topic["caption"] +
+        "\nSource: " + topic["source"],
         encoding="utf-8"
     )
 
