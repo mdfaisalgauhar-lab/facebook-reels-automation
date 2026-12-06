@@ -62,7 +62,21 @@ def run(cmd):
     subprocess.run([str(x) for x in cmd], check=True)
 
 def font(size):
+    # Devanagari font for Hindi captions.
     for p in FONT_PATHS:
+        if Path(p).exists():
+            return ImageFont.truetype(p, size, layout_engine=ImageFont.Layout.RAQM)
+    return ImageFont.load_default()
+
+LATIN_FONT_PATHS = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+]
+
+def latin_font(size):
+    # Use a Latin-capable font for the English brand header; the Devanagari
+    # font intentionally used for Hindi captions may not contain Latin glyphs.
+    for p in LATIN_FONT_PATHS:
         if Path(p).exists():
             return ImageFont.truetype(p, size, layout_engine=ImageFont.Layout.RAQM)
     return ImageFont.load_default()
@@ -200,9 +214,9 @@ def make_vertical_scene(panel_path, scene_no, total, sentence, topic_title):
     canvas.paste(sharp.convert("RGBA"), (px, py), mask)
 
     draw = ImageDraw.Draw(canvas)
-    draw.text((68, 92), "MIND UNLOCKED", font=font(42), fill=GOLD)
+    draw.text((68, 92), "MIND UNLOCKED", font=latin_font(42), fill=GOLD)
     draw.text((70, 151), "PSYCHOLOGY  •  MIND MYSTERIES",
-              font=font(22), fill=MUTED)
+              font=latin_font(22), fill=MUTED)
     draw.line((70, 205, 1010, 205), fill=(245, 196, 102, 150), width=2)
 
     # Captions are composited only after scene crossfades, preventing double-text ghosting.
