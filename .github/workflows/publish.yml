@@ -1,16 +1,16 @@
-
-name: Build Facebook Reel Preview
+name: Build and Publish Facebook Reel
 
 on:
   workflow_dispatch:
     inputs:
       publish_to_facebook:
-        description: "Keep false for the first test"
+        description: "Choose true only when you want this Reel published publicly"
         required: true
         default: "false"
         type: choice
         options:
           - "false"
+          - "true"
 
 permissions:
   contents: read
@@ -39,15 +39,22 @@ jobs:
           pip install 'torch>=2.4' --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt
 
-      - name: Build Reel preview
+      - name: Build Reel
         run: |
           cd app
           python main.py
 
-      - name: Save preview
+      - name: Publish Reel to Facebook Page
+        if: ${{ inputs.publish_to_facebook == 'true' }}
+        env:
+          META_PAGE_ACCESS_TOKEN: ${{ secrets.META_PAGE_ACCESS_TOKEN }}
+          META_PAGE_ID: ${{ secrets.META_PAGE_ID }}
+          META_GRAPH_VERSION: v27.0
+        run: python app/facebook_publish.py
+
+      - name: Save Reel artifact
         uses: actions/upload-artifact@v4
         with:
-          name: reel-preview
+          name: reel-output
           path: app/output/
           retention-days: 7
-          
