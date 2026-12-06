@@ -1,3 +1,13 @@
 Pillow>=10.0.0,<13
-edge-tts>=7.0.0
 requests>=2.31.0,<3
+huggingface_hub>=0.26.0
+transformers>=5.0.0
+safetensors>=0.4.0
+sentencepiece>=0.2.0
+numpy>=1.26.0
+soundfile>=0.12.0
+misaki[en]>=0.9.4
+espeakng-loader>=0.2.4
+phonemizer-fork>=3.3.2
+spacy>=3.8.0
+num2words>=0.5.0
