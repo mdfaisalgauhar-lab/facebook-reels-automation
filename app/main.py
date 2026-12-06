@@ -494,7 +494,7 @@ def build_video(topic):
         "ffmpeg", "-y",
         "-i", str(silent_video),
         "-i", str(joined_audio),
-        "-vf", f"subtitles={ass_path.name}",
+        "-vf", f"subtitles={ass_path.resolve().as_posix()}",
         "-map", "0:v:0",
         "-map", "1:a:0",
         "-c:v", "libx264",
@@ -534,4 +534,4 @@ if __name__ == "__main__":
     selected_topic = random.choice(TOPICS)
     log(f"Selected topic: {selected_topic['title']}")
     build_video(selected_topic)
-            
+    
