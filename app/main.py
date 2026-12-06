@@ -9,15 +9,15 @@ scenes. Captions are rendered as independent transparent overlays after scene
 crossfades, preventing duplicate/ghosted subtitles during transitions.
 """
 
-import asyncio
 import random
 import re
 import shutil
 import subprocess
 import time
 from pathlib import Path
+import importlib.util
+import sys
 
-import edge_tts
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
 from content import TOPICS
@@ -28,9 +28,10 @@ OUT = BASE / "output"
 STORYBOARD = ASSETS / "deja_vu_storyboard.png"
 
 W, H, FPS = 1080, 1920, 30
-VOICE = "hi-IN-SwaraNeural"
-VOICE_RATE = "-5%"
-VOICE_PITCH = "-1Hz"
+TTS_REPO = "Oomni/mithi-v2-flash"
+TTS_DIR = BASE / "models" / "mithi-v2-flash"
+TTS_VOICE = "vaidehi"
+TTS_LANGUAGE = "hi"
 GOLD = (245, 196, 102)
 WHITE = (250, 248, 242)
 MUTED = (193, 205, 219)
@@ -212,29 +213,58 @@ def make_vertical_scene(panel_path, scene_no, total, sentence, topic_title):
     canvas.convert("RGB").save(out, quality=95)
     return out
 
-async def tts_to_file(text, target):
-    comm = edge_tts.Communicate(text, VOICE, rate=VOICE_RATE, pitch=VOICE_PITCH)
-    with target.open("wb") as f:
-        async for chunk in comm.stream():
-            if chunk["type"] == "audio":
-                f.write(chunk["data"])
-    if not target.exists() or target.stat().st_size < 1000:
-        raise RuntimeError("TTS returned an empty audio file.")
+def load_mithi():
+    """Download and load the free open-source Mithi Hindi TTS model once."""
+    global _MITHI_TTS
+    if "_MITHI_TTS" in globals():
+        return _MITHI_TTS
+
+    from huggingface_hub import snapshot_download
+
+    TTS_DIR.mkdir(parents=True, exist_ok=True)
+    log("Preparing Mithi v2 Flash Hindi voice model (first run downloads ~200 MB).")
+    snapshot_download(
+        repo_id=TTS_REPO,
+        local_dir=str(TTS_DIR),
+        ignore_patterns=["README.md", "assets/**", ".gitattributes"],
+    )
+
+    model_script = TTS_DIR / "run.py"
+    if not model_script.exists():
+        raise FileNotFoundError("Mithi model download did not include run.py.")
+    spec = importlib.util.spec_from_file_location("mithi_v2_runtime", model_script)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Could not load Mithi TTS runtime.")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+
+    import torch
+    torch.set_num_threads(min(4, torch.get_num_threads()))
+    _MITHI_TTS = module.Mithi(str(TTS_DIR), device="cpu")
+    return _MITHI_TTS
+
 
 def create_voice(text, target):
+    """Generate one continuous Hindi narration track with Mithi v2 Flash."""
     error = None
-    for attempt in range(1, 4):
+    for attempt in range(1, 3):
         try:
             if target.exists():
                 target.unlink()
-            log(f"Generating continuous Hindi narration with {VOICE} ({attempt}/3)")
-            asyncio.run(tts_to_file(text, target))
+            log(f"Generating Hindi narration with Mithi v2 Flash / {TTS_VOICE} ({attempt}/2)")
+            tts = load_mithi()
+            audio = tts.synthesize(text, lang=TTS_LANGUAGE, voice=TTS_VOICE)
+            tts.save(audio, str(target))
+            if not target.exists() or target.stat().st_size < 1000:
+                raise RuntimeError("Mithi returned an empty audio file.")
             return
         except Exception as exc:
             error = exc
-            log(f"TTS attempt {attempt} failed: {exc}")
-            time.sleep(attempt * 3)
-    raise RuntimeError(f"Could not generate voice after 3 attempts: {error}")
+            log(f"Mithi TTS attempt {attempt} failed: {exc}")
+            time.sleep(attempt * 2)
+    raise RuntimeError(f"Could not generate Hindi narration with Mithi: {error}")
+
 
 def create_scene_clip(image_path, clip_path, clip_duration):
     # Stronger continuous Ken Burns movement; subtitles are added after transitions.
