@@ -1,266 +1,134 @@
-import asyncio
-import re
-import subprocess
-import textwrap
+import asyncio, random, re, subprocess, html
 from pathlib import Path
-
-from PIL import Image, ImageDraw, ImageFont
+import requests
+from PIL import Image, ImageDraw, ImageFont, ImageEnhance
 import edge_tts
-
 from content import TOPICS
 
-# Output files are saved inside app/output/
-OUT = Path("output")
-OUT.mkdir(exist_ok=True)
+OUT=Path("output"); OUT.mkdir(exist_ok=True)
+W,H=1080,1920
+VOICE="hi-IN-MadhurNeural"; RATE="-3%"; PITCH="+0Hz"
+GOLD=(244,194,92); WHITE=(250,250,246); BG=(10,18,38)
+FONT="/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 
-W, H = 1080, 1920
-BG = (10, 18, 38)
-GOLD = (244, 194, 92)
-WHITE = (250, 250, 246)
-MUTED = (160, 178, 205)
+def run(cmd): subprocess.run(cmd,check=True)
+def font(n): return ImageFont.truetype(FONT,n) if Path(FONT).exists() else ImageFont.load_default()
+def sentences(t): return [x.strip() for x in re.split(r"(?<=[.!?।])\s+",t.strip()) if x.strip()]
 
-VOICE = "hi-IN-SwaraNeural"
-VOICE_RATE = "-3%"
-VOICE_PITCH = "+0Hz"
+def topic_image(topic):
+    query=topic.get("image_query",topic["title"])
+    try:
+        p=requests.get("https://commons.wikimedia.org/w/api.php",params={
+            "action":"query","generator":"search","gsrsearch":query,"gsrnamespace":6,
+            "gsrlimit":6,"prop":"imageinfo","iiprop":"url|extmetadata","iiurlwidth":1500,
+            "format":"json"},headers={"User-Agent":"MindUnlockedEducationalReels/1.0"},timeout=20)
+        p.raise_for_status()
+        pages=p.json().get("query",{}).get("pages",{})
+        for page in pages.values():
+            info=page.get("imageinfo",[{}])[0]; url=info.get("thumburl") or info.get("url")
+            if not url: continue
+            data=requests.get(url,timeout=20); data.raise_for_status()
+            src=OUT/"source.jpg"; src.write_bytes(data.content)
+            im=Image.open(src).convert("RGB")
+            scale=max(W/im.width,H/im.height); im=im.resize((int(im.width*scale),int(im.height*scale)))
+            x=(im.width-W)//2; y=(im.height-H)//2; im=im.crop((x,y,x+W,y+H))
+            im=ImageEnhance.Brightness(im).enhance(.42); im.save(OUT/"background.jpg")
+            meta=info.get("extmetadata",{})
+            artist=re.sub("<.*?>","",meta.get("Artist",{}).get("value","Author not listed"))
+            lic=html.unescape(meta.get("LicenseShortName",{}).get("value","Wikimedia Commons"))
+            return im, f"Image credit: {artist}; {lic}; https://commons.wikimedia.org/wiki/{page.get('title','')}"
+    except Exception as e: print("Using designed background:",e)
+    im=Image.new("RGB",(W,H),BG); d=ImageDraw.Draw(im)
+    d.ellipse((500,200,1300,1000),outline=(34,55,90),width=20)
+    d.ellipse((-300,1000,500,1800),outline=(34,55,90),width=20)
+    return im,"Background artwork: generated locally"
 
-# Keep every text element inside the gold frame with a safe margin.
-SIDE_MARGIN = 110
-MAX_TEXT_WIDTH = W - (SIDE_MARGIN * 2)
-MAX_TEXT_HEIGHT = 900
-MIN_FONT_SIZE = 42
-MAX_FONT_SIZE = 72
-
-
-def run(command):
-    subprocess.run(command, check=True)
-
-
-def get_duration(path):
-    result = subprocess.check_output(
-        [
-            "ffprobe", "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            str(path),
-        ],
-        text=True,
-    )
-    return float(result.strip())
-
-
-def get_font(size):
-    candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
-    ]
-    for candidate in candidates:
-        if Path(candidate).exists():
-            return ImageFont.truetype(candidate, size)
-    return ImageFont.load_default()
-
-
-def split_sentences(narration):
-    pieces = re.split(r"(?<=[.!?।])\s+", narration.strip())
-    return [piece.strip() for piece in pieces if piece.strip()]
-
-
-def wrap_by_pixel_width(draw, text, font, max_width):
-    """Wrap text using measured pixel width, not a fixed character count."""
-    words = text.upper().split()
-    lines = []
-    current = ""
-
-    for word in words:
-        candidate = word if not current else current + " " + word
-        box = draw.textbbox((0, 0), candidate, font=font)
-        if box[2] - box[0] <= max_width:
-            current = candidate
+def wrap(draw,text,f,maxw):
+    lines=[]; cur=""
+    for word in text.upper().split():
+        test=word if not cur else cur+" "+word
+        if draw.textbbox((0,0),test,font=f)[2] <= maxw: cur=test
         else:
-            if current:
-                lines.append(current)
-            # A single unusually long word is split safely by characters.
-            if draw.textbbox((0, 0), word, font=font)[2] <= max_width:
-                current = word
-            else:
-                piece = ""
-                for char in word:
-                    test = piece + char
-                    if draw.textbbox((0, 0), test, font=font)[2] <= max_width:
-                        piece = test
-                    else:
-                        if piece:
-                            lines.append(piece)
-                        piece = char
-                current = piece
-
-    if current:
-        lines.append(current)
+            if cur: lines.append(cur)
+            cur=word
+    if cur: lines.append(cur)
     return lines
 
+def scene(bg,sentence,i,total):
+    im=bg.copy(); d=ImageDraw.Draw(im)
+    shade=Image.new("RGBA",(W,H),(5,12,27,85)); im=Image.alpha_composite(im.convert("RGBA"),shade).convert("RGB")
+    d=ImageDraw.Draw(im)
+    d.rounded_rectangle((48,100,1032,1815),radius=48,outline=GOLD,width=4)
+    d.text((95,175),"MIND UNLOCKED",font=font(48),fill=GOLD)
+    d.text((98,250),"PSYCHOLOGY  •  MIND FACTS",font=font(25),fill=(160,178,205))
+    size=72
+    while size>=40:
+        f=font(size); lines=wrap(d,sentence,f,880)
+        boxes=[d.textbbox((0,0),x,font=f) for x in lines]
+        heights=[b[3]-b[1] for b in boxes]; gap=int(size*.38)
+        total_h=sum(heights)+gap*(len(lines)-1)
+        if total_h<=900 and max(b[2]-b[0] for b in boxes)<=880: break
+        size-=2
+    y=(H-total_h)//2
+    for line,b,h in zip(lines,boxes,heights):
+        width=b[2]-b[0]; x=max(100,min((W-width)//2,W-100-width))
+        d.text((x+3,y+4),line,font=f,fill=(0,0,0)); d.text((x,y),line,font=f,fill=WHITE)
+        y+=h+gap
+    d.rounded_rectangle((100,1610,980,1700),radius=28,fill=(13,28,51))
+    d.text((140,1634),f"FACT {i:02d} / {total:02d}",font=font(30),fill=GOLD)
+    p=OUT/f"scene_{i:02d}.png"; im.save(p); return p
 
-def fit_text(draw, sentence):
-    """Choose the largest font that fits both width and height limits."""
-    for size in range(MAX_FONT_SIZE, MIN_FONT_SIZE - 1, -2):
-        font = get_font(size)
-        lines = wrap_by_pixel_width(draw, sentence, font, MAX_TEXT_WIDTH)
-        boxes = [draw.textbbox((0, 0), line, font=font) for line in lines]
-        heights = [box[3] - box[1] for box in boxes]
-        gap = max(18, int(size * 0.42))
-        total_height = sum(heights) + gap * max(0, len(lines) - 1)
-        widest = max((box[2] - box[0] for box in boxes), default=0)
+async def make_audio(sentence,path):
+    tts=edge_tts.Communicate(sentence,VOICE,rate=RATE,pitch=PITCH)
+    words=[]
+    with path.open("wb") as f:
+        async for part in tts.stream():
+            if part["type"]=="audio": f.write(part["data"])
+            elif part["type"]=="WordBoundary":
+                words.append((part.get("text",""),part.get("offset",0)/10_000_000,part.get("duration",0)/10_000_000))
+    return words
 
-        if widest <= MAX_TEXT_WIDTH and total_height <= MAX_TEXT_HEIGHT:
-            return font, lines, boxes, heights, gap, total_height
+def ass_time(t):
+    cs=max(0,round(t*100)); h,cs=divmod(cs,360000); m,cs=divmod(cs,6000); s,c=divmod(cs,100)
+    return f"{h}:{m:02d}:{s:02d}.{c:02d}"
 
-    font = get_font(MIN_FONT_SIZE)
-    lines = wrap_by_pixel_width(draw, sentence, font, MAX_TEXT_WIDTH)
-    boxes = [draw.textbbox((0, 0), line, font=font) for line in lines]
-    heights = [box[3] - box[1] for box in boxes]
-    gap = 18
-    total_height = sum(heights) + gap * max(0, len(lines) - 1)
-    return font, lines, boxes, heights, gap, total_height
+def build(topic):
+    ss=sentences(topic["narration"]); bg,credit=topic_image(topic)
+    timeline=0; audio=[]; clips=[]; rows=[]
+    for i,s in enumerate(ss,1):
+        mp3=OUT/f"voice_{i:02d}.mp3"; wav=OUT/f"voice_{i:02d}.wav"
+        words=asyncio.run(make_audio(s,mp3))
+        run(["ffmpeg","-y","-i",str(mp3),"-ar","48000","-ac","2",str(wav)])
+        dur=float(subprocess.check_output(["ffprobe","-v","error","-show_entries","format=duration","-of","default=nw=1:nk=1",str(wav)],text=True).strip())
+        audio.append(wav); pic=scene(bg,s,i,len(ss)); clip=OUT/f"clip_{i:02d}.mp4"
+        run(["ffmpeg","-y","-loop","1","-i",str(pic),"-t",f"{dur:.3f}","-vf","zoompan=z='min(zoom+0.0005,1.07)':d=1:s=1080x1920:fps=30,format=yuv420p","-r","30","-an","-c:v","libx264","-preset","veryfast","-pix_fmt","yuv420p",str(clip)])
+        clips.append(clip); rows.append((s,words,timeline,timeline+dur)); timeline+=dur
+    al=OUT/"audio.txt"; al.write_text("".join(f"file '{p.resolve()}'\n" for p in audio))
+    joined=OUT/"voice.wav"; run(["ffmpeg","-y","-f","concat","-safe","0","-i",str(al),"-c","copy",str(joined)])
+    vl=OUT/"video.txt"; vl.write_text("".join(f"file '{p.resolve()}'\n" for p in clips))
+    silent=OUT/"silent.mp4"; run(["ffmpeg","-y","-f","concat","-safe","0","-i",str(vl),"-c","copy",str(silent)])
+    ass=["""[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+[V4+ Styles]
+Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
+Style: Word,DejaVu Sans,54,&H005CC2F4,&H00F6FAFA,&H00101826,&H990A1226,1,0,1,3,1,2,90,90,260,1
+[Events]
+Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
+"""]
+    for s,words,start,end in rows:
+        if words:
+            karaoke="".join(r"{\k"+str(max(1,round(d*100)))+"}"+w.replace("{",r"\{").replace("}",r"\}")+" " for w,off,d in words).strip()
+        else: karaoke=s
+        ass.append(f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Word,,0,0,0,,{karaoke}\n")
+    assfile=OUT/"captions.ass"; assfile.write_text("".join(ass),encoding="utf-8")
+    final=OUT/"reel.mp4"
+    run(["ffmpeg","-y","-i",str(silent),"-i",str(joined),"-vf",f"subtitles={assfile.name}","-map","0:v:0","-map","1:a:0","-c:v","libx264","-preset","veryfast","-crf","20","-c:a","aac","-b:a","192k","-af","loudnorm=I=-16:TP=-1.5:LRA=11","-shortest","-movflags","+faststart",str(final)])
+    (OUT/"caption.txt").write_text(topic["narration"]+"\n\n"+topic["caption"]+"\nSource: "+topic["source"]+"\n"+credit,encoding="utf-8")
+    print("Created",final,"with topic image, word-timed gold karaoke captions and normalized voice.")
+    print("Male Hindi voice:",VOICE,"rate:",RATE)
 
-
-def create_scene(sentence, index, total):
-    image = Image.new("RGB", (W, H), BG)
-    draw = ImageDraw.Draw(image)
-
-    # Decorative rings and original navy/gold frame.
-    draw.ellipse((720, -180, 1280, 380), outline=(34, 52, 82), width=9)
-    draw.ellipse((-250, 1500, 390, 2140), outline=(34, 52, 82), width=9)
-    draw.rounded_rectangle(
-        (58, 120, 1022, 1800), radius=48, outline=GOLD, width=4
-    )
-
-    draw.text((105, 205), "MIND UNLOCKED", font=get_font(48), fill=GOLD)
-    draw.text(
-        (105, 285), "PSYCHOLOGY  •  MIND FACTS",
-        font=get_font(25), fill=MUTED
-    )
-
-    # Pixel-based wrapping prevents captions from crossing screen edges.
-    font, lines, boxes, heights, gap, block_height = fit_text(draw, sentence)
-    y = (H - block_height) // 2
-
-    for line, box, line_height in zip(lines, boxes, heights):
-        line_width = box[2] - box[0]
-        x = (W - line_width) // 2
-        # Final safety clamp in case a font has unusual side bearings.
-        x = max(SIDE_MARGIN, min(x, W - SIDE_MARGIN - line_width))
-        draw.text((x, y), line, font=font, fill=WHITE)
-        y += line_height + gap
-
-    draw.rounded_rectangle(
-        (105, 1600, 975, 1685), radius=30, fill=(22, 36, 62)
-    )
-    draw.text(
-        (145, 1622), f"FACT {index:02d}  /  {total:02d}",
-        font=get_font(28), fill=GOLD
-    )
-
-    image_path = OUT / f"scene_{index:02d}.png"
-    image.save(image_path)
-    return image_path
-
-
-async def create_voice(sentence, output_path):
-    communicator = edge_tts.Communicate(
-        sentence,
-        VOICE,
-        rate=VOICE_RATE,
-        pitch=VOICE_PITCH,
-    )
-    await communicator.save(str(output_path))
-
-
-def build_video(topic):
-    narration = topic["narration"].strip()
-    sentences = split_sentences(narration)
-    if not sentences:
-        raise ValueError("The selected topic has no narration sentences.")
-
-    audio_parts = []
-    video_parts = []
-
-    for index, sentence in enumerate(sentences, start=1):
-        mp3_path = OUT / f"sentence_{index:02d}.mp3"
-        wav_path = OUT / f"sentence_{index:02d}.wav"
-
-        asyncio.run(create_voice(sentence, mp3_path))
-        run([
-            "ffmpeg", "-y", "-i", str(mp3_path),
-            "-ar", "48000", "-ac", "2", str(wav_path)
-        ])
-
-        duration = get_duration(wav_path)
-        audio_parts.append(wav_path)
-
-        scene_path = create_scene(sentence, index, len(sentences))
-        clip_path = OUT / f"clip_{index:02d}.mp4"
-        run([
-            "ffmpeg", "-y",
-            "-loop", "1", "-i", str(scene_path),
-            "-t", f"{duration:.3f}",
-            "-vf",
-            "zoompan=z='min(zoom+0.00035,1.05)':d=1:"
-            "s=1080x1920:fps=30,format=yuv420p",
-            "-r", "30", "-an",
-            "-c:v", "libx264", "-preset", "veryfast",
-            "-pix_fmt", "yuv420p",
-            str(clip_path),
-        ])
-        video_parts.append(clip_path)
-
-    # Join sentence audio in narration order.
-    audio_list = OUT / "audio_list.txt"
-    with audio_list.open("w", encoding="utf-8") as handle:
-        for wav_path in audio_parts:
-            handle.write(f"file '{wav_path.resolve()}'\n")
-
-    joined_audio = OUT / "voice.wav"
-    run([
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
-        "-i", str(audio_list), "-c", "copy", str(joined_audio)
-    ])
-
-    # Join matching sentence cards.
-    video_list = OUT / "video_list.txt"
-    with video_list.open("w", encoding="utf-8") as handle:
-        for clip_path in video_parts:
-            handle.write(f"file '{clip_path.resolve()}'\n")
-
-    silent_video = OUT / "silent_video.mp4"
-    run([
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
-        "-i", str(video_list), "-c", "copy", str(silent_video)
-    ])
-
-    final_video = OUT / "reel.mp4"
-    run([
-        "ffmpeg", "-y",
-        "-i", str(silent_video),
-        "-i", str(joined_audio),
-        "-map", "0:v:0", "-map", "1:a:0",
-        "-c:v", "copy", "-c:a", "aac",
-        "-shortest", "-movflags", "+faststart",
-        str(final_video),
-    ])
-
-    (OUT / "caption.txt").write_text(
-        narration + "\n\n" + topic["caption"] +
-        "\nSource: " + topic["source"],
-        encoding="utf-8",
-    )
-
-    print(f"Created {final_video} with {len(sentences)} sentence-matched cards.")
-    print(f"Female voice: {VOICE} ({VOICE_RATE}, {VOICE_PITCH})")
-
-
-if __name__ == "__main__":
-    import random
-
-    topic = random.choice(TOPICS)
-    print("Creating:", topic["title"])
-    build_video(topic)
-    print("Preview created successfully!")
-    
+if __name__=="__main__":
+    topic=random.choice(TOPICS); print("Creating:",topic["title"]); build(topic)
+            
