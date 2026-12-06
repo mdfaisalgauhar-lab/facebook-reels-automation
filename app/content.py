@@ -1,7 +1,7 @@
 TOPICS = [
     {
         "title": "Déjà vu",
-        "narration": "Kabhi kisi naye pal ko dekhkar laga hai, yeh pehle bhi hua hai? Jaise wahi jagah, wahi awaaz, aur wahi ehsaas. Is anubhav ko déjà vu kaha jata hai. Researchers ise dimaag ki memory aur familiarity se jodkar dekhte hain. Kabhi-kabhi dimaag kisi pal ko pehchana hua mehsoos kara sakta hai. Lekin déjà vu ka exact reason abhi poori tarah samjha nahi gaya.",
+        "narration": "क्या कभी किसी नए पल में आपको लगा है कि यह सब पहले भी हो चुका है? जैसे वही जगह, वही आवाज़ और वही एहसास। इस अनुभव को डेजा वू कहा जाता है। शोधकर्ता इसे दिमाग़ की याददाश्त और पहचान की प्रक्रिया से जोड़कर समझने की कोशिश करते हैं। कभी-कभी दिमाग़ किसी नए पल को पहले से जाना-पहचाना महसूस करा सकता है। लेकिन डेजा वू होने की असली वजह अभी पूरी तरह समझी नहीं गई है।",
         "scenes": [
             "YEH PEHLE BHI HUA HAI?",
             "IS FEELING KA NAAM HAI",
