@@ -232,10 +232,10 @@ def create_voice(text, target):
 def create_scene_clip(image_path, audio_path, clip_path, clip_duration):
     # Slow Ken Burns zoom, alternating drift direction per scene.
     direction = "1" if int(re.search(r"scene_(\d+)", image_path.name).group(1)) % 2 else "-1"
-    zoom_expr = "min(zoom+0.00028,1.045)"
-    # Very gentle alternating horizontal drift prevents the still-image feel.
-    x_expr = f"iw/2-(iw/zoom/2)+({direction})*iw*0.012*sin(on/150)"
-    y_expr = "ih/2-(ih/zoom/2)+ih*0.006*sin(on/190)"
+    # More visible, slow Ken Burns movement with a restrained diagonal drift.
+    zoom_expr = "min(zoom+0.00016,1.105)"
+    x_expr = f"iw/2-(iw/zoom/2)+({direction})*iw*0.018*sin(on/210)"
+    y_expr = "ih/2-(ih/zoom/2)+ih*0.012*sin(on/260)"
     vf = (
         f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':"
         f"d=1:s={W}x{H}:fps={FPS},format=yuv420p"
@@ -286,9 +286,25 @@ def build(topic):
     overlap = 0.45
     clip_durations = [duration(OUT / f"voice_{i:02d}.wav")
                       for i in range(1, len(clips) + 1)]
+    # Create an original, quiet ambient bed locally with FFmpeg (no copyrighted track).
+    total_audio = sum(clip_durations) - overlap * max(0, len(clips) - 1)
+    music = OUT / "ambient_bed.wav"
+    music_expr = (
+        "aevalsrc=0.020*sin(2*PI*110*t)+0.014*sin(2*PI*164.81*t)+"
+        "0.010*sin(2*PI*220*t):s=48000:d=" + f"{total_audio:.3f}"
+    )
+    run([
+        "ffmpeg", "-y", "-f", "lavfi", "-i", music_expr,
+        "-af", f"lowpass=f=900,afade=t=in:st=0:d=1.2,"
+              f"afade=t=out:st={max(0.0, total_audio - 1.5):.3f}:d=1.5,volume=0.55",
+        "-c:a", "pcm_s16le", music
+    ])
+
     cmd = ["ffmpeg", "-y"]
     for clip in clips:
         cmd += ["-i", clip]
+    music_input = len(clips)
+    cmd += ["-i", music]
     graph = []
     for i in range(len(clips)):
         graph.append(
@@ -296,7 +312,10 @@ def build(topic):
         )
     if len(clips) == 1:
         graph.append("[v0]null[vout]")
-        graph.append("[0:a]anull[aout]")
+        graph.append(
+            f"[0:a][{music_input}:a]amix=inputs=2:duration=first:"
+            "weights='1 0.16':normalize=0,alimiter=limit=0.95[aout]"
+        )
     else:
         cumulative = clip_durations[0]
         previous = "v0"
@@ -316,7 +335,10 @@ def build(topic):
             audio_previous = next_audio
             cumulative += clip_durations[i]
         graph.append(f"[{previous}]null[vout]")
-        graph.append(f"[{audio_previous}]anull[aout]")
+        graph.append(
+            f"[{audio_previous}][{music_input}:a]amix=inputs=2:duration=first:"
+            "weights='1 0.16':normalize=0,alimiter=limit=0.95[aout]"
+        )
     cmd += [
         "-filter_complex", ";".join(graph),
         "-map", "[vout]", "-map", "[aout]",
