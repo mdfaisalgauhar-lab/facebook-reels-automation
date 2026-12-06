@@ -308,7 +308,7 @@ def build(topic):
         )
 
     # One uninterrupted TTS generation preserves prosody and pitch across the reel.
-    narration_audio = OUT / "narration.mp3"
+    narration_audio = OUT / "narration.wav"
     create_voice(narration, narration_audio)
     total_audio = duration(narration_audio)
 
