@@ -1,7 +1,7 @@
 """
 Mind Unlocked — cinematic story Reel builder
 Run from app/: python main.py
-Requires: edge-tts, Pillow, requests (requests optional for non-storyboard topics)
+Requires: Pillow, Mithi v2 Flash dependencies, FFmpeg + FFprobe
 FFmpeg + FFprobe must be installed on the runner.
 
 For the Deja Vu topic, storyboard panels in assets/ are cropped into story
