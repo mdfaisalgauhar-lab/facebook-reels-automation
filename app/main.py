@@ -239,10 +239,11 @@ def create_voice(text, target):
 def create_scene_clip(image_path, audio_path, clip_path, clip_duration):
     # Slow Ken Burns zoom, alternating drift direction per scene.
     direction = "1" if int(re.search(r"scene_(\d+)", image_path.name).group(1)) % 2 else "-1"
-    # More visible, slow Ken Burns movement with a restrained diagonal drift.
-    zoom_expr = "min(zoom+0.00016,1.105)"
-    x_expr = f"iw/2-(iw/zoom/2)+({direction})*iw*0.018*sin(on/210)"
-    y_expr = "ih/2-(ih/zoom/2)+ih*0.012*sin(on/260)"
+    # A visible but restrained Ken Burns push-in on every short scene.
+    # Resetting per scene keeps the motion continuous without an abrupt jump.
+    zoom_expr = "min(zoom+0.00042,1.085)"
+    x_expr = f"iw/2-(iw/zoom/2)+({direction})*iw*0.024*sin(on/210)"
+    y_expr = "ih/2-(ih/zoom/2)+ih*0.016*sin(on/260)"
     vf = (
         f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':"
         f"d=1:s={W}x{H}:fps={FPS},format=yuv420p"
