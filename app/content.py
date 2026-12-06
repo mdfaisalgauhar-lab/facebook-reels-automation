@@ -1,7 +1,7 @@
 TOPICS = [
     {
         "title": "Déjà vu",
-        "narration": "Kabhi aisa laga hai ki jo moment abhi ho raha hai, woh pehle bhi ho chuka hai? Is feeling ko déjà vu kehte hain. Scientists ise memory aur familiarity processing se jod kar study karte hain. Lekin iska exact reason abhi fully understood nahi hai.",
+        "narration": "Kabhi kisi naye pal ko dekhkar laga hai, yeh pehle bhi hua hai? Jaise wahi jagah, wahi awaaz, aur wahi ehsaas. Is anubhav ko déjà vu kaha jata hai. Researchers ise dimaag ki memory aur familiarity se jodkar dekhte hain. Kabhi-kabhi dimaag kisi pal ko pehchana hua mehsoos kara sakta hai. Lekin déjà vu ka exact reason abhi poori tarah samjha nahi gaya.",
         "scenes": [
             "YEH PEHLE BHI HUA HAI?",
             "IS FEELING KA NAAM HAI",
