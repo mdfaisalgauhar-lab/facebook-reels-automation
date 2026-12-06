@@ -29,8 +29,8 @@ STORYBOARD = ASSETS / "deja_vu_storyboard.png"
 
 W, H, FPS = 1080, 1920, 30
 VOICE = "hi-IN-SwaraNeural"
-VOICE_RATE = "-2%"
-VOICE_PITCH = "+0Hz"
+VOICE_RATE = "-5%"
+VOICE_PITCH = "-1Hz"
 GOLD = (245, 196, 102)
 WHITE = (250, 248, 242)
 MUTED = (193, 205, 219)
@@ -240,9 +240,9 @@ def create_scene_clip(image_path, clip_path, clip_duration):
     # Stronger continuous Ken Burns movement; subtitles are added after transitions.
     scene_no = int(re.search(r"scene_(\d+)", image_path.name).group(1))
     direction = "1" if scene_no % 2 else "-1"
-    zoom_expr = "min(zoom+0.00055,1.12)"
-    x_expr = f"iw/2-(iw/zoom/2)+({direction})*iw*0.025*sin(on/180)"
-    y_expr = "ih/2-(ih/zoom/2)+ih*0.014*sin(on/230)"
+    zoom_expr = "min(zoom+0.00095,1.14)"
+    x_expr = f"iw/2-(iw/zoom/2)+({direction})*iw*0.035*sin(on/180)"
+    y_expr = "ih/2-(ih/zoom/2)+ih*0.022*sin(on/230)"
     vf = (
         f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':"
         f"d=1:s={W}x{H}:fps={FPS},format=yuv420p"
@@ -264,84 +264,70 @@ def build(topic):
     title = str(topic.get("title", "")).lower()
     if "deja" in title or "déjà" in title:
         panels = crop_panels()
-        log("Using the six-panel consistent-character Deja Vu storyboard.")
+        log("Using six distinct storyboard panels for six short visual beats.")
     else:
-        # Don't misleadingly reuse the Deja Vu character storyboard for another topic.
         raise RuntimeError(
-            "This cinematic sample currently contains Deja Vu visuals only. "
-            "Set the Deja Vu topic first; create a separate storyboard asset "
-            "before enabling other topics."
+            "This sample currently has Deja Vu visuals only. "
+            "Add a matching storyboard before enabling another topic."
         )
 
-    # Generate one continuous narration track. Sentence-by-sentence TTS resets
-    # prosody and creates unnatural pitch/rhythm, so do not synthesize fragments.
+    if len(sentences) != len(panels):
+        raise ValueError(
+            f"Deja Vu needs exactly {len(panels)} narration beats; "
+            f"received {len(sentences)}. Keep one short line per storyboard panel."
+        )
+
+    # One uninterrupted TTS generation preserves prosody and pitch across the reel.
     narration_audio = OUT / "narration.mp3"
     create_voice(narration, narration_audio)
     total_audio = duration(narration_audio)
 
-    # Estimate sentence display windows by word count while preserving one
-    # uninterrupted voice track. Small overlap allowance keeps video duration aligned.
+    # Give each of the six unique storyboard panels its own timed beat.
     word_counts = [max(1, len(s.split())) for s in sentences]
     total_words = sum(word_counts)
-    overlap = 0.30
-    extra = overlap * max(0, len(sentences) - 1)
+    overlap = 0.24
+    transition_total = overlap * (len(sentences) - 1)
     scene_durations = [
-        total_audio * count / total_words + extra / max(1, len(sentences))
+        max(2.0, (total_audio + transition_total) * count / total_words)
         for count in word_counts
     ]
+    # Normalize to narration length plus the planned visual overlap.
+    target_sum = total_audio + transition_total
+    scale = target_sum / sum(scene_durations)
+    scene_durations = [d * scale for d in scene_durations]
 
-    clips = []
-    caption_overlays = []
-    for idx, sentence in enumerate(sentences, 1):
-        panel = panels[min(idx - 1, len(panels) - 1)]
-        scene = make_vertical_scene(panel, idx, len(sentences), sentence, topic.get("title", ""))
+    clips, caption_overlays = [], []
+    for idx, (sentence, panel) in enumerate(zip(sentences, panels), 1):
+        scene = make_vertical_scene(panel, idx, len(sentences), sentence,
+                                    topic.get("title", ""))
         caption_overlays.append(create_caption_overlay(sentence, idx))
         clip = OUT / f"clip_{idx:02d}.mp4"
         create_scene_clip(scene, clip, scene_durations[idx - 1])
         clips.append(clip)
 
-    # Build video-only crossfades. Narration remains a single continuous track,
-    # avoiding clipped syllables and robotic cadence caused by audio crossfades.
     final = OUT / "reel.mp4"
     clip_durations = [duration(p) for p in clips]
     cmd = ["ffmpeg", "-y"]
     for clip in clips:
         cmd += ["-i", clip]
-
     narration_input = len(clips)
     cmd += ["-i", narration_audio]
-
-    # A very quiet original ambient bed; narration is never crossfaded or chopped.
-    music = OUT / "ambient_bed.wav"
-    music_expr = (
-        "aevalsrc=0.020*sin(2*PI*110*t)+0.014*sin(2*PI*164.81*t)+"
-        "0.010*sin(2*PI*220*t):s=48000:d=" + f"{total_audio:.3f}"
-    )
-    run([
-        "ffmpeg", "-y", "-f", "lavfi", "-i", music_expr,
-        "-af", f"lowpass=f=700,afade=t=in:st=0:d=1.2,"
-              f"afade=t=out:st={max(0.0, total_audio - 1.5):.3f}:d=1.5,volume=0.35",
-        "-c:a", "pcm_s16le", music
-    ])
-    music_input = narration_input + 1
-    cmd += ["-i", music]
 
     graph = []
     for i in range(len(clips)):
         graph.append(
             f"[{i}:v]fps={FPS},scale={W}:{H}:flags=lanczos,setsar=1,format=yuv420p[v{i}]"
         )
+
+    caption_switches = []
     if len(clips) == 1:
         graph.append("[v0]null[vbase]")
-        caption_switches = []
     else:
         cumulative = clip_durations[0]
         previous = "v0"
-        caption_switches = []
         for i in range(1, len(clips)):
             offset = max(0.0, cumulative - overlap * i)
-            switch = max(0.0, cumulative - overlap * i + overlap / 2)
-            caption_switches.append(switch)
+            caption_switches.append(offset + overlap / 2)
             next_video = f"vx{i}"
             graph.append(
                 f"[{previous}][v{i}]xfade=transition=fade:duration={overlap}:"
@@ -351,14 +337,13 @@ def build(topic):
             cumulative += clip_durations[i]
         graph.append(f"[{previous}]null[vbase]")
 
-    # Captions are composited once, after the scene crossfade, so text never
-    # doubles or ghosts during a transition.
+    # Add one caption layer at a time, after the video transitions. No duplicate text.
     for overlay_path in caption_overlays:
         cmd += ["-loop", "1", "-framerate", str(FPS), "-i", overlay_path]
     video_label = "vbase"
-    caption_edges = [0.0] + caption_switches + [total_audio + 0.1]
-    for i, overlay_path in enumerate(caption_overlays):
-        input_index = music_input + 1 + i
+    caption_edges = [0.0] + caption_switches + [total_audio + 0.5]
+    for i in range(len(caption_overlays)):
+        input_index = narration_input + 1 + i
         next_label = f"vcaption{i}"
         graph.append(
             f"[{video_label}][{input_index}:v]overlay=0:0:"
@@ -366,18 +351,16 @@ def build(topic):
             f"eof_action=pass[{next_label}]"
         )
         video_label = next_label
-    graph.append(
-        f"[{narration_input}:a][{music_input}:a]amix=inputs=2:duration=first:"
-        "weights='1 0.10':normalize=0,alimiter=limit=0.95[aout]"
-    )
     graph.append(f"[{video_label}]null[vout]")
+    graph.append(f"[{narration_input}:a]aresample=48000,alimiter=limit=0.95[aout]")
 
     cmd += [
         "-filter_complex", ";".join(graph),
         "-map", "[vout]", "-map", "[aout]",
+        "-t", f"{total_audio:.3f}",
         "-c:v", "libx264", "-preset", "medium", "-crf", "18",
         "-pix_fmt", "yuv420p", "-r", str(FPS),
-        "-c:a", "aac", "-b:a", "192k",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
         "-movflags", "+faststart", final
     ]
     run(cmd)
@@ -390,8 +373,9 @@ def build(topic):
         topic.get("source", "Not provided"), encoding="utf-8"
     )
     log(f"SUCCESS: {final} | {W}x{H} | {FPS} FPS | {total:.1f}s")
-    log("Continuous Hindi narration; captions composited after video transitions.")
+    log("Six unique visual beats; continuous narration; no synthetic drone/music.")
     return final
+
 
 def main():
     if not TOPICS:
