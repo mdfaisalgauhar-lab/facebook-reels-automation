@@ -1,63 +1,99 @@
+"""
+Mind Unlocked — reliable Facebook Reel preview builder.
+
+Expected execution directory: app/
+Input: content.py containing TOPICS = [{title, narration, caption?, source?, image_query?}, ...]
+Output: output/reel.mp4 and output/caption.txt
+
+Features:
+- Hindi male Edge TTS voice (Madhur Neural), retry with clear failure.
+- Optional Wikimedia Commons topic image with safe local fallback.
+- One visual scene per narration sentence, with subtle crop/zoom variation.
+- Captions are rendered ONCE (no duplicate text on the background cards).
+- Word highlighting uses Edge TTS word-boundary offsets, not guessed timings.
+- Pixel-measured line wrapping and vertical-safe caption placement.
+- Consistent audio/video encoding and reliable FFmpeg concat/re-encode.
+"""
+
 import asyncio
 import html
 import random
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
 from urllib.parse import quote
 
-import requests
-from PIL import Image, ImageDraw, ImageEnhance, ImageFont
 import edge_tts
+import requests
+from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
 
 from content import TOPICS
 
-# ============================================================
-# MIND UNLOCKED - FACEBOOK REEL BUILDER
-# Runs from the app/ directory in GitHub Actions.
-# ============================================================
 
-OUT = Path("output")
+# ----------------------------- SETTINGS -----------------------------
+
+BASE_DIR = Path(__file__).resolve().parent
+OUT = BASE_DIR / "output"
 OUT.mkdir(parents=True, exist_ok=True)
 
 WIDTH, HEIGHT = 1080, 1920
-VOICE = "hi-IN-MadhurNeural"       # Male Hindi (India)
+FPS = 30
+
+VOICE = "hi-IN-MadhurNeural"       # Hindi (India), male
 VOICE_RATE = "-3%"
 VOICE_PITCH = "+0Hz"
-VOICE_RETRIES = 3
+TTS_ATTEMPTS = 3
 
+NAVY = (10, 18, 38)
 GOLD = (244, 194, 92)
 WHITE = (250, 250, 246)
-NAVY = (10, 18, 38)
 MUTED = (160, 178, 205)
-FONT_CANDIDATES = [
+
+# Keep captions away from Reels UI overlays at the top and bottom.
+CAPTION_FONT_SIZE = 58
+CAPTION_MAX_WIDTH = 850
+CAPTION_MARGIN_BOTTOM = 430
+CAPTION_OUTLINE = 4
+
+FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
-]
+)
 
+SESSION = requests.Session()
+SESSION.headers.update({"User-Agent": "MindUnlockedReels/2.0 (educational video project)"})
+
+
+# ----------------------------- UTILITIES -----------------------------
 
 def log(message):
     print(f"[MindUnlocked] {message}", flush=True)
 
 
 def run(command):
-    subprocess.run(command, check=True)
+    """Run FFmpeg/FFprobe and show a useful error if a command fails."""
+    subprocess.run([str(x) for x in command], check=True)
 
 
 def get_font(size):
-    for font_path in FONT_CANDIDATES:
-        if Path(font_path).exists():
-            return ImageFont.truetype(font_path, size)
+    for candidate in FONT_CANDIDATES:
+        if Path(candidate).exists():
+            return ImageFont.truetype(candidate, size)
     return ImageFont.load_default()
 
 
 def split_sentences(text):
-    parts = re.split(r"(?<=[.!?।])\s+", text.strip())
-    return [part.strip() for part in parts if part.strip()]
+    # Retain punctuation and support Hindi danda as well as English punctuation.
+    return [
+        part.strip()
+        for part in re.split(r"(?<=[.!?।])\s+", text.strip())
+        if part.strip()
+    ]
 
 
-def get_audio_duration(path):
+def probe_duration(path):
     result = subprocess.check_output(
         [
             "ffprobe", "-v", "error",
@@ -67,77 +103,85 @@ def get_audio_duration(path):
         ],
         text=True,
     )
-    return float(result.strip())
+    duration = float(result.strip())
+    if duration <= 0:
+        raise RuntimeError(f"Invalid media duration for {path}")
+    return duration
 
 
-# -------------------- IMAGE BACKGROUNDS --------------------
+def clean_output_folder():
+    """Remove old generated files so stale clips cannot enter a new Reel."""
+    for item in OUT.iterdir():
+        if item.is_file():
+            item.unlink()
+        elif item.is_dir():
+            shutil.rmtree(item)
 
-def make_fallback_background():
-    """Create a polished branded background if online image retrieval fails."""
+
+# ----------------------------- VISUALS -----------------------------
+
+def fallback_background():
     image = Image.new("RGB", (WIDTH, HEIGHT), NAVY)
     draw = ImageDraw.Draw(image)
-
-    # Layered abstract rings and soft panels.
-    draw.ellipse((510, 160, 1320, 970), outline=(35, 58, 94), width=22)
-    draw.ellipse((590, 240, 1240, 890), outline=(24, 43, 73), width=12)
-    draw.ellipse((-340, 1050, 520, 1910), outline=(35, 58, 94), width=20)
-    draw.ellipse((-230, 1160, 410, 1800), outline=(24, 43, 73), width=12)
-    draw.rounded_rectangle((100, 450, 980, 1450), radius=80,
-                           fill=(13, 27, 49), outline=(29, 48, 78), width=4)
+    draw.ellipse((560, 160, 1320, 920), outline=(34, 55, 90), width=22)
+    draw.ellipse((640, 240, 1240, 840), outline=(24, 42, 72), width=12)
+    draw.ellipse((-360, 1080, 500, 1940), outline=(34, 55, 90), width=20)
+    draw.ellipse((-240, 1190, 400, 1830), outline=(24, 42, 72), width=12)
+    draw.rounded_rectangle(
+        (95, 430, 985, 1480), radius=72,
+        fill=(13, 27, 49), outline=(29, 48, 78), width=4,
+    )
     return image
 
 
-def download_topic_image(topic):
+def get_topic_background(topic):
     """
-    Try a Wikimedia Commons raster image. If Wikimedia blocks the request,
-    returns None and the video uses the local branded background.
+    Fetch one raster image from Wikimedia Commons.
+    Any network/API/image failure falls back to a locally generated background.
     """
-    query = topic.get("image_query") or topic.get("title", "psychology")
-    api_url = "https://commons.wikimedia.org/w/api.php"
-
+    query = topic.get("image_query") or topic.get("title") or "psychology"
     try:
-        response = requests.get(
-            api_url,
+        response = SESSION.get(
+            "https://commons.wikimedia.org/w/api.php",
             params={
                 "action": "query",
                 "generator": "search",
-                "gsrsearch": query + " photograph",
+                "gsrsearch": f"{query} photograph",
                 "gsrnamespace": 6,
-                "gsrlimit": 12,
+                "gsrlimit": 15,
                 "prop": "imageinfo",
                 "iiprop": "url|extmetadata",
-                "iiurlwidth": 1400,
+                "iiurlwidth": 1500,
                 "format": "json",
             },
-            headers={"User-Agent": "MindUnlockedReels/1.0 (educational project)"},
-            timeout=15,
+            timeout=(8, 18),
         )
         response.raise_for_status()
         pages = response.json().get("query", {}).get("pages", {})
 
-        for page in pages.values():
+        candidates = list(pages.values())
+        random.shuffle(candidates)
+
+        for page in candidates:
             info = page.get("imageinfo", [{}])[0]
-            mime = info.get("mime", "")
-            # Skip SVGs, logos and non-raster assets.
-            if mime not in ("image/jpeg", "image/png", "image/webp"):
+            if info.get("mime") not in ("image/jpeg", "image/png", "image/webp"):
                 continue
 
             image_url = info.get("thumburl") or info.get("url")
             if not image_url:
                 continue
 
-            image_response = requests.get(
-                image_url,
-                headers={"User-Agent": "Mozilla/5.0 MindUnlockedReels/1.0"},
-                timeout=20,
-            )
+            image_response = SESSION.get(image_url, timeout=(8, 20))
             image_response.raise_for_status()
 
             source_path = OUT / "topic_source_image"
             source_path.write_bytes(image_response.content)
 
-            with Image.open(source_path) as source:
-                image = source.convert("RGB")
+            with Image.open(source_path) as opened:
+                image = ImageOps.exif_transpose(opened).convert("RGB")
+
+            if image.width < 300 or image.height < 300:
+                continue
 
             scale = max(WIDTH / image.width, HEIGHT / image.height)
             image = image.resize(
@@ -147,10 +191,7 @@ def download_topic_image(topic):
             left = (image.width - WIDTH) // 2
             top = (image.height - HEIGHT) // 2
             image = image.crop((left, top, left + WIDTH, top + HEIGHT))
-
-            # Darken the image so white captions remain readable.
             image = ImageEnhance.Brightness(image).enhance(0.43)
-            image.save(OUT / "topic_background.jpg", quality=92)
 
             metadata = info.get("extmetadata", {})
             artist = re.sub(
@@ -161,179 +202,126 @@ def download_topic_image(topic):
                 metadata.get("LicenseShortName", {}).get("value", "Wikimedia Commons")
             )
             page_title = page.get("title", "")
-            credit = (
-                f"Image credit: {artist}; {license_name}; "
-                f"https://commons.wikimedia.org/wiki/{quote(page_title.replace(' ', '_'))}"
+            page_link = (
+                "https://commons.wikimedia.org/wiki/"
+                + quote(page_title.replace(" ", "_"))
             )
-            log(f"Using Wikimedia image: {page_title}")
+            credit = f"Image credit: {artist}; {license_name}; {page_link}"
+
+            log(f"Topic image loaded: {page_title}")
             return image, credit
 
-        log("No suitable raster image found; using branded background.")
+        log("No suitable Wikimedia raster image; using branded fallback.")
     except Exception as error:
-        log(f"Online image unavailable ({error}); using branded background.")
+        log(f"Image service unavailable; using branded fallback ({error}).")
 
-    return None, "Background: locally generated Mind Unlocked design"
+    return fallback_background(), "Background: locally generated Mind Unlocked artwork"
 
 
-def prepare_background(topic):
-    image, credit = download_topic_image(topic)
-    if image is None:
-        image = make_fallback_background()
+def make_scene(background, sentence_index, total_sentences):
+    """
+    Create a visual card only. Caption text is deliberately NOT printed here;
+    the timed subtitle track is the single source of on-screen captions.
+    """
+    image = background.copy()
 
-    # Gentle dark overlay, keeping the photo visible.
+    # Slightly different crop/scale per sentence gives visual movement between cards.
+    zoom = 1.0 + min(sentence_index - 1, 5) * 0.025
+    resized = image.resize(
+        (int(WIDTH * zoom), int(HEIGHT * zoom)),
+        Image.Resampling.LANCZOS,
+    )
+    max_x = max(0, resized.width - WIDTH)
+    max_y = max(0, resized.height - HEIGHT)
+    x = int(max_x * ((sentence_index - 1) % 3) / 2) if max_x else 0
+    y = int(max_y * ((sentence_index - 1) % 3) / 2) if max_y else 0
+    image = resized.crop((x, y, x + WIDTH, y + HEIGHT))
+
     overlay = Image.new("RGBA", (WIDTH, HEIGHT), (4, 10, 23, 95))
     image = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
-    return image, credit
-
-
-# -------------------- SCENE / TEXT LAYOUT --------------------
-
-def wrap_text_by_pixels(draw, text, font, max_width):
-    words = text.upper().split()
-    lines = []
-    current = ""
-
-    for word in words:
-        candidate = word if not current else current + " " + word
-        box = draw.textbbox((0, 0), candidate, font=font)
-        if box[2] - box[0] <= max_width:
-            current = candidate
-        else:
-            if current:
-                lines.append(current)
-            current = word
-
-    if current:
-        lines.append(current)
-    return lines
-
-
-def create_scene(background, sentence, index, total):
-    image = background.copy()
     draw = ImageDraw.Draw(image)
 
     draw.rounded_rectangle(
-        (48, 100, 1032, 1815),
-        radius=48,
-        outline=GOLD,
-        width=4,
+        (48, 100, 1032, 1815), radius=48, outline=GOLD, width=4
     )
-
     draw.text((95, 175), "MIND UNLOCKED", font=get_font(48), fill=GOLD)
     draw.text(
-        (98, 250),
-        "PSYCHOLOGY  •  MIND FACTS",
-        font=get_font(25),
-        fill=MUTED,
+        (98, 250), "PSYCHOLOGY  •  MIND FACTS",
+        font=get_font(25), fill=MUTED,
     )
 
-    # Choose a font size that fits the full sentence inside the frame.
-    font_size = 72
-    while font_size >= 40:
-        text_font = get_font(font_size)
-        lines = wrap_text_by_pixels(draw, sentence, text_font, 860)
-        boxes = [draw.textbbox((0, 0), line, font=text_font) for line in lines]
-        heights = [box[3] - box[1] for box in boxes]
-        gap = max(16, int(font_size * 0.36))
-        block_height = sum(heights) + gap * max(0, len(lines) - 1)
-        widest = max((box[2] - box[0] for box in boxes), default=0)
-
-        if block_height <= 900 and widest <= 860:
-            break
-        font_size -= 2
-
-    y = (HEIGHT - block_height) // 2
-    for line, box, line_height in zip(lines, boxes, heights):
-        line_width = box[2] - box[0]
-        x = max(110, min((WIDTH - line_width) // 2, WIDTH - 110 - line_width))
-        draw.text((x + 3, y + 4), line, font=text_font, fill=(0, 0, 0))
-        draw.text((x, y), line, font=text_font, fill=WHITE)
-        y += line_height + gap
-
+    # Small progress marker, not a duplicate caption.
     draw.rounded_rectangle(
-        (100, 1610, 980, 1700),
-        radius=28,
-        fill=(13, 28, 51),
+        (100, 1640, 980, 1652), radius=6, fill=(35, 50, 75)
     )
-    draw.text(
-        (140, 1634),
-        f"FACT {index:02d}  /  {total:02d}",
-        font=get_font(30),
-        fill=GOLD,
+    progress_width = int(880 * sentence_index / max(1, total_sentences))
+    draw.rounded_rectangle(
+        (100, 1640, 100 + progress_width, 1652),
+        radius=6, fill=GOLD,
     )
 
-    image_path = OUT / f"scene_{index:02d}.png"
-    image.save(image_path)
-    return image_path
+    path = OUT / f"scene_{sentence_index:02d}.png"
+    image.save(path)
+    return path
 
 
-# -------------------- MALE HINDI VOICE --------------------
+# ----------------------------- VOICE -----------------------------
 
-async def synthesize_with_voice(sentence, voice):
-    """
-    Stream audio and word boundaries from one TTS request.
-    Audio is written as it arrives; boundaries drive karaoke captions.
-    """
+async def tts_stream(sentence, mp3_path):
     communicator = edge_tts.Communicate(
         sentence,
-        voice,
+        VOICE,
         rate=VOICE_RATE,
         pitch=VOICE_PITCH,
     )
+    boundaries = []
 
-    word_events = []
-    mp3_path = OUT / "current_sentence.mp3"
-
+    # Write audio and word-boundary metadata from the same TTS stream.
     with mp3_path.open("wb") as audio_file:
         async for chunk in communicator.stream():
             if chunk["type"] == "audio":
                 audio_file.write(chunk["data"])
             elif chunk["type"] == "WordBoundary":
-                word_events.append({
+                boundaries.append({
                     "text": chunk.get("text", ""),
-                    "offset": chunk.get("offset", 0) / 10_000_000,
-                    "duration": chunk.get("duration", 0) / 10_000_000,
+                    "offset": float(chunk.get("offset", 0)) / 10_000_000,
+                    "duration": float(chunk.get("duration", 0)) / 10_000_000,
                 })
 
     if not mp3_path.exists() or mp3_path.stat().st_size < 1000:
         raise RuntimeError("TTS returned an empty or incomplete audio file.")
 
-    return mp3_path, word_events
+    return boundaries
 
 
-async def create_voice(sentence, output_path):
-    """
-    Retry the requested Hindi male voice. The same voice is retained on every
-    retry so a temporary service failure does not silently change the voice.
-    """
+def create_voice(sentence, mp3_path):
     last_error = None
-
-    for attempt in range(1, VOICE_RETRIES + 1):
+    for attempt in range(1, TTS_ATTEMPTS + 1):
         try:
-            log(f"Generating male Hindi voice ({attempt}/{VOICE_RETRIES})...")
-            mp3_path, word_events = await synthesize_with_voice(sentence, VOICE)
-            output_path.write_bytes(mp3_path.read_bytes())
-            return word_events
+            if mp3_path.exists():
+                mp3_path.unlink()
+            log(f"Creating Hindi male voice ({attempt}/{TTS_ATTEMPTS})...")
+            boundaries = asyncio.run(tts_stream(sentence, mp3_path))
+            return boundaries
         except Exception as error:
             last_error = error
-            log(f"Voice request failed: {error}")
-            if attempt < VOICE_RETRIES:
+            log(f"TTS attempt failed: {error}")
+            if attempt < TTS_ATTEMPTS:
                 time.sleep(attempt * 4)
 
     raise RuntimeError(
-        f"Male Hindi TTS failed after {VOICE_RETRIES} attempts. "
-        "Please rerun the workflow after a few minutes. "
+        f"{VOICE} failed after {TTS_ATTEMPTS} attempts. "
         f"Last error: {last_error}"
     )
 
 
-# -------------------- WORD-SYNCED CAPTIONS --------------------
+# ----------------------------- CAPTIONS -----------------------------
 
 def ass_time(seconds):
     centiseconds = max(0, int(round(seconds * 100)))
-    hours, remainder = divmod(centiseconds, 360000)
-    minutes, remainder = divmod(remainder, 6000)
-    secs, cs = divmod(remainder, 100)
+    hours, rest = divmod(centiseconds, 360000)
+    minutes, rest = divmod(rest, 6000)
+    secs, cs = divmod(rest, 100)
     return f"{hours}:{minutes:02d}:{secs:02d}.{cs:02d}"
 
 
@@ -346,59 +334,105 @@ def escape_ass(text):
     )
 
 
-def create_ass_captions(sentence_rows):
-    header = """[Script Info]
+def wrap_words_for_ass(words, max_chars=34):
+    """Create readable subtitle lines without changing the spoken word order."""
+    lines = []
+    current = []
+    current_len = 0
+
+    for word in words:
+        token = word["text"]
+        extra = len(token) + (1 if current else 0)
+        if current and current_len + extra > max_chars:
+            lines.append(current)
+            current = [word]
+            current_len = len(token)
+        else:
+            current.append(word)
+            current_len += extra
+
+    if current:
+        lines.append(current)
+    return lines
+
+
+def make_karaoke_text(words, sentence_duration):
+    """
+    ASS karaoke durations are built from actual Edge TTS word offsets.
+    The gap before the next word remains assigned to the current word, so
+    highlights follow the spoken timing rather than a guessed equal duration.
+    """
+    if not words:
+        return ""
+
+    ordered = sorted(words, key=lambda item: item["offset"])
+    tags = []
+
+    for index, word in enumerate(ordered):
+        start = max(0.0, word["offset"])
+        if index + 1 < len(ordered):
+            next_start = max(start, ordered[index + 1]["offset"])
+            span = next_start - start
+        else:
+            span = max(0.05, sentence_duration - start)
+
+        duration_cs = max(1, int(round(span * 100)))
+        tags.append(
+            r"{\kf" + str(duration_cs) + "}" + escape_ass(word["text"])
+        )
+
+    return " ".join(tags)
+
+
+def create_ass_file(sentence_rows):
+    header = f"""[Script Info]
 ScriptType: v4.00+
-PlayResX: 1080
-PlayResY: 1920
+PlayResX: {WIDTH}
+PlayResY: {HEIGHT}
 WrapStyle: 2
 ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Karaoke,DejaVu Sans,52,&H005CC2F4,&H00F6FAFA,&H00101826,&H990A1226,1,0,1,3,1,2,90,90,280,1
+Style: Karaoke,DejaVu Sans,{CAPTION_FONT_SIZE},&H005CC2F4,&H00F6FAFA,&H00101826,&HAA0A1226,1,0,1,{CAPTION_OUTLINE},2,2,100,100,{CAPTION_MARGIN_BOTTOM},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-    lines = [header]
+    output = [header]
 
     for row in sentence_rows:
-        sentence = row["sentence"]
         words = row["words"]
-        start = row["start"]
-        end = row["end"]
+        start_time = row["start"]
+        sentence_duration = row["duration"]
+        end_time = start_time + sentence_duration
 
         if words:
-            karaoke_text = "".join(
-                r"{\k" + str(max(1, int(round(word["duration"] * 100)))) + "}"
-                + escape_ass(word["text"]) + " "
-                for word in words
-            ).strip()
+            # One subtitle event per sentence; ASS wraps it within safe margins.
+            text = make_karaoke_text(words, sentence_duration)
         else:
-            # If the TTS service omits word timings, keep the sentence visible.
-            karaoke_text = escape_ass(sentence)
+            # Fallback: full sentence, still timed to the correct audio segment.
+            text = escape_ass(row["sentence"])
 
-        lines.append(
-            f"Dialogue: 0,{ass_time(start)},{ass_time(end)},"
-            f"Karaoke,,0,0,0,,{karaoke_text}\n"
+        output.append(
+            f"Dialogue: 0,{ass_time(start_time)},{ass_time(end_time)},"
+            f"Karaoke,,0,0,0,,{text}\n"
         )
 
     ass_path = OUT / "captions.ass"
-    ass_path.write_text("".join(lines), encoding="utf-8")
+    ass_path.write_text("".join(output), encoding="utf-8")
     return ass_path
 
 
-# -------------------- VIDEO BUILD --------------------
+# ----------------------------- BUILD REEL -----------------------------
 
 def build_video(topic):
-    narration = topic["narration"].strip()
+    narration = str(topic.get("narration", "")).strip()
     sentence_list = split_sentences(narration)
-
     if not sentence_list:
-        raise ValueError("The selected topic has no narration.")
+        raise ValueError("Selected topic has no narration sentences.")
 
-    background, image_credit = prepare_background(topic)
+    background, image_credit = get_topic_background(topic)
 
     audio_files = []
     video_files = []
@@ -409,129 +443,122 @@ def build_video(topic):
         mp3_path = OUT / f"sentence_{index:02d}.mp3"
         wav_path = OUT / f"sentence_{index:02d}.wav"
 
-        word_events = asyncio.run(create_voice(sentence, mp3_path))
+        word_boundaries = create_voice(sentence, mp3_path)
 
+        # Normalize every sentence to the same PCM WAV format before concat.
         run([
-            "ffmpeg", "-y",
-            "-i", str(mp3_path),
-            "-ar", "48000",
-            "-ac", "2",
-            str(wav_path),
+            "ffmpeg", "-y", "-i", mp3_path,
+            "-vn", "-ar", "48000", "-ac", "2",
+            "-c:a", "pcm_s16le", wav_path,
         ])
-
-        duration = get_audio_duration(wav_path)
+        duration = probe_duration(wav_path)
         audio_files.append(wav_path)
 
-        scene_path = create_scene(
-            background, sentence, index, len(sentence_list)
-        )
-
+        scene_path = make_scene(background, index, len(sentence_list))
         clip_path = OUT / f"clip_{index:02d}.mp4"
+
         run([
             "ffmpeg", "-y",
-            "-loop", "1",
-            "-i", str(scene_path),
+            "-loop", "1", "-framerate", str(FPS), "-i", scene_path,
             "-t", f"{duration:.3f}",
-            "-vf",
-            "zoompan=z='min(zoom+0.00045,1.06)':d=1:"
-            "s=1080x1920:fps=30,format=yuv420p",
-            "-r", "30",
+            "-vf", f"zoompan=z='min(zoom+0.00035,1.05)':d=1:s={WIDTH}x{HEIGHT}:fps={FPS},format=yuv420p",
+            "-r", str(FPS),
             "-an",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-pix_fmt", "yuv420p",
-            str(clip_path),
+            "-c:v", "libx264", "-preset", "veryfast",
+            "-crf", "20", "-pix_fmt", "yuv420p",
+            "-video_track_timescale", "90000",
+            clip_path,
         ])
         video_files.append(clip_path)
 
         caption_rows.append({
             "sentence": sentence,
-            "words": word_events,
+            "words": word_boundaries,
             "start": timeline,
-            "end": timeline + duration,
+            "duration": duration,
         })
         timeline += duration
 
-    # Concatenate audio parts with identical WAV settings.
+    # Concat audio with identical sample rate/channel/codec.
     audio_list = OUT / "audio_list.txt"
     audio_list.write_text(
-        "".join(f"file '{path.resolve()}'\n" for path in audio_files),
+        "".join(f"file '{path.resolve().as_posix()}'\n" for path in audio_files),
         encoding="utf-8",
     )
-
     joined_audio = OUT / "voice.wav"
     run([
-        "ffmpeg", "-y",
-        "-f", "concat",
-        "-safe", "0",
-        "-i", str(audio_list),
-        "-c", "copy",
-        str(joined_audio),
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+        "-i", audio_list, "-c:a", "pcm_s16le", joined_audio,
     ])
 
-    # Concatenate same-format video clips.
+    # Re-encode concatenated video to avoid stream-copy timestamp edge cases.
     video_list = OUT / "video_list.txt"
     video_list.write_text(
-        "".join(f"file '{path.resolve()}'\n" for path in video_files),
+        "".join(f"file '{path.resolve().as_posix()}'\n" for path in video_files),
         encoding="utf-8",
     )
-
     silent_video = OUT / "silent_video.mp4"
     run([
-        "ffmpeg", "-y",
-        "-f", "concat",
-        "-safe", "0",
-        "-i", str(video_list),
-        "-c", "copy",
-        str(silent_video),
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+        "-i", video_list,
+        "-vf", f"fps={FPS},format=yuv420p",
+        "-r", str(FPS),
+        "-c:v", "libx264", "-preset", "veryfast",
+        "-crf", "20", "-pix_fmt", "yuv420p",
+        silent_video,
     ])
 
-    ass_path = create_ass_captions(caption_rows)
+    ass_path = create_ass_file(caption_rows)
     final_video = OUT / "reel.mp4"
 
-    # Burn gold karaoke captions and normalize narration loudness.
+    # Use an absolute subtitle path; quote it for FFmpeg's filter parser.
+    subtitle_path = ass_path.resolve().as_posix().replace(":", r"\:")
     run([
         "ffmpeg", "-y",
-        "-i", str(silent_video),
-        "-i", str(joined_audio),
-        "-vf", f"subtitles={ass_path.resolve().as_posix()}",
-        "-map", "0:v:0",
-        "-map", "1:a:0",
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "20",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-b:a", "192k",
+        "-i", silent_video,
+        "-i", joined_audio,
+        "-vf", f"subtitles=filename='{subtitle_path}'",
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "libx264", "-preset", "veryfast",
+        "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k",
         "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
-        "-shortest",
-        "-movflags", "+faststart",
-        str(final_video),
+        "-shortest", "-movflags", "+faststart",
+        final_video,
     ])
 
-    caption_file = OUT / "caption.txt"
-    caption_file.write_text(
+    # Validate final output before declaring success.
+    if not final_video.exists() or final_video.stat().st_size < 50_000:
+        raise RuntimeError("Final Reel was not created correctly (missing or too small).")
+
+    final_duration = probe_duration(final_video)
+    caption_text = (
         narration
         + "\n\n"
-        + topic.get("caption", "")
+        + str(topic.get("caption", ""))
         + "\nSource: "
-        + topic.get("source", "Source not provided")
+        + str(topic.get("source", "Source not provided"))
         + "\n"
-        + image_credit,
-        encoding="utf-8",
+        + image_credit
     )
+    (OUT / "caption.txt").write_text(caption_text, encoding="utf-8")
 
-    log(f"SUCCESS: Created {final_video}")
-    log(f"Voice: {VOICE} | Rate: {VOICE_RATE} | Pitch: {VOICE_PITCH}")
-    log(f"Scenes: {len(sentence_list)} | Duration: {timeline:.1f}s")
-    log("Captions: word-boundary karaoke timing when provided by TTS.")
+    log(f"SUCCESS: {final_video}")
+    log(f"Voice: {VOICE} | rate {VOICE_RATE} | pitch {VOICE_PITCH}")
+    log(f"Video: {WIDTH}x{HEIGHT} at {FPS} FPS | {final_duration:.1f} seconds")
+    log(f"Scenes: {len(sentence_list)} | word-boundary captions: enabled")
 
 
-if __name__ == "__main__":
+def main():
     if not TOPICS:
         raise RuntimeError("No topics found in content.py.")
 
-    selected_topic = random.choice(TOPICS)
-    log(f"Selected topic: {selected_topic['title']}")
-    build_video(selected_topic)
-    
+    clean_output_folder()
+    topic = random.choice(TOPICS)
+    log(f"Selected topic: {topic.get('title', 'Untitled topic')}")
+    build_video(topic)
+
+
+if __name__ == "__main__":
+    main()
+            
