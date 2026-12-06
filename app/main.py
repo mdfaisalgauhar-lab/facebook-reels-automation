@@ -4,9 +4,9 @@ Run from app/: python main.py
 Requires: edge-tts, Pillow, requests (requests optional for non-storyboard topics)
 FFmpeg + FFprobe must be installed on the runner.
 
-For the Deja Vu topic, the six cinematic storyboard panels in assets/ are
-cropped into six consistent story scenes. Captions are rendered into each
-scene image with measured line wrapping (no ASS auto-wrap dependency).
+For the Deja Vu topic, storyboard panels in assets/ are cropped into story
+scenes. Captions are rendered as independent transparent overlays after scene
+crossfades, preventing duplicate/ghosted subtitles during transitions.
 """
 
 import asyncio
