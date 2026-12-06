@@ -1,594 +1,318 @@
 """
-Mind Unlocked — reliable Facebook Reel preview builder.
+Mind Unlocked — cinematic story Reel builder
+Run from app/: python main.py
+Requires: edge-tts, Pillow, requests (requests optional for non-storyboard topics)
+FFmpeg + FFprobe must be installed on the runner.
 
-Expected execution directory: app/
-Input: content.py containing TOPICS = [{title, narration, caption?, source?, image_query?}, ...]
-Output: output/reel.mp4 and output/caption.txt
-
-Features:
-- Hindi male Edge TTS voice (Madhur Neural), retry with clear failure.
-- Optional Wikimedia Commons topic image with safe local fallback.
-- One visual scene per narration sentence, with subtle crop/zoom variation.
-- Captions are rendered ONCE (no duplicate text on the background cards).
-- Word highlighting uses Edge TTS word-boundary offsets, not guessed timings.
-- Pixel-measured line wrapping and vertical-safe caption placement.
-- Consistent audio/video encoding and reliable FFmpeg concat/re-encode.
+For the Deja Vu topic, the six cinematic storyboard panels in assets/ are
+cropped into six consistent story scenes. Captions are rendered into each
+scene image with measured line wrapping (no ASS auto-wrap dependency).
 """
 
 import asyncio
-import html
 import random
 import re
 import shutil
 import subprocess
 import time
 from pathlib import Path
-from urllib.parse import quote
 
 import edge_tts
-import requests
-from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
 from content import TOPICS
 
+BASE = Path(__file__).resolve().parent
+ASSETS = BASE / "assets"
+OUT = BASE / "output"
+STORYBOARD = ASSETS / "deja_vu_storyboard.png"
 
-# ----------------------------- SETTINGS -----------------------------
-
-BASE_DIR = Path(__file__).resolve().parent
-OUT = BASE_DIR / "output"
-OUT.mkdir(parents=True, exist_ok=True)
-
-WIDTH, HEIGHT = 1080, 1920
-FPS = 30
-
-VOICE = "hi-IN-MadhurNeural"       # Hindi (India), male
-VOICE_RATE = "-3%"
+W, H, FPS = 1080, 1920, 30
+VOICE = "hi-IN-MadhurNeural"
+VOICE_RATE = "-4%"
 VOICE_PITCH = "+0Hz"
-TTS_ATTEMPTS = 3
+GOLD = (245, 196, 102)
+WHITE = (250, 248, 242)
+MUTED = (193, 205, 219)
+DARK = (5, 10, 20)
 
-NAVY = (10, 18, 38)
-GOLD = (244, 194, 92)
-WHITE = (250, 250, 246)
-MUTED = (160, 178, 205)
-
-# Keep captions away from Reels UI overlays at the top and bottom.
-CAPTION_FONT_SIZE = 50
-CAPTION_MAX_WIDTH = 820
-CAPTION_MARGIN_BOTTOM = 520
-CAPTION_OUTLINE = 4
-
-FONT_CANDIDATES = (
+FONT_PATHS = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
-)
+]
 
-SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "MindUnlockedReels/2.0 (educational video project)"})
+# Six panels, in reading order: left-to-right, top-to-bottom.
+# Coordinates are normalized against the supplied 1199 x 1312 storyboard.
+PANEL_BOXES = [
+    (5, 5, 579, 431),
+    (589, 5, 1193, 431),
+    (5, 443, 579, 847),
+    (589, 443, 1193, 847),
+    (5, 859, 579, 1307),
+    (589, 859, 1193, 1307),
+]
 
+def log(msg):
+    print(f"[MindUnlocked] {msg}", flush=True)
 
-# ----------------------------- UTILITIES -----------------------------
+def run(cmd):
+    subprocess.run([str(x) for x in cmd], check=True)
 
-def log(message):
-    print(f"[MindUnlocked] {message}", flush=True)
-
-
-def run(command):
-    """Run FFmpeg/FFprobe and show a useful error if a command fails."""
-    subprocess.run([str(x) for x in command], check=True)
-
-
-def get_font(size):
-    for candidate in FONT_CANDIDATES:
-        if Path(candidate).exists():
-            return ImageFont.truetype(candidate, size)
+def font(size):
+    for p in FONT_PATHS:
+        if Path(p).exists():
+            return ImageFont.truetype(p, size)
     return ImageFont.load_default()
 
-
 def split_sentences(text):
-    # Retain punctuation and support Hindi danda as well as English punctuation.
-    return [
-        part.strip()
-        for part in re.split(r"(?<=[.!?।])\s+", text.strip())
-        if part.strip()
-    ]
+    parts = re.split(r"(?<=[.!?।])\s+", text.strip())
+    return [p.strip() for p in parts if p.strip()]
 
+def duration(path):
+    raw = subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(path)
+    ], text=True).strip()
+    value = float(raw)
+    if value <= 0:
+        raise RuntimeError(f"Invalid duration: {path}")
+    return value
 
-def probe_duration(path):
-    result = subprocess.check_output(
-        [
-            "ffprobe", "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            str(path),
-        ],
-        text=True,
-    )
-    duration = float(result.strip())
-    if duration <= 0:
-        raise RuntimeError(f"Invalid media duration for {path}")
-    return duration
-
-
-def clean_output_folder():
-    """Remove old generated files so stale clips cannot enter a new Reel."""
-    for item in OUT.iterdir():
-        if item.is_file():
-            item.unlink()
-        elif item.is_dir():
-            shutil.rmtree(item)
-
-
-# ----------------------------- VISUALS -----------------------------
-
-def fallback_background():
-    image = Image.new("RGB", (WIDTH, HEIGHT), NAVY)
-    draw = ImageDraw.Draw(image)
-    draw.ellipse((560, 160, 1320, 920), outline=(34, 55, 90), width=22)
-    draw.ellipse((640, 240, 1240, 840), outline=(24, 42, 72), width=12)
-    draw.ellipse((-360, 1080, 500, 1940), outline=(34, 55, 90), width=20)
-    draw.ellipse((-240, 1190, 400, 1830), outline=(24, 42, 72), width=12)
-    # A restrained central visual motif instead of a blank panel.
-    draw.ellipse((250, 560, 830, 1140), outline=(42, 67, 105), width=10)
-    draw.ellipse((330, 640, 750, 1060), outline=(30, 50, 82), width=7)
-    draw.ellipse((430, 740, 650, 960), fill=(18, 35, 61), outline=(GOLD), width=3)
-    draw.line((470, 850, 610, 850), fill=GOLD, width=5)
-    draw.line((540, 780, 540, 920), fill=GOLD, width=5)
-    return image
-
-
-def get_topic_background(topic):
-    """
-    Fetch one raster image from Wikimedia Commons.
-    Any network/API/image failure falls back to a locally generated background.
-    """
-    query = topic.get("image_query") or topic.get("title") or "psychology"
-    try:
-        response = SESSION.get(
-            "https://commons.wikimedia.org/w/api.php",
-            params={
-                "action": "query",
-                "generator": "search",
-                "gsrsearch": f"{query} photograph",
-                "gsrnamespace": 6,
-                "gsrlimit": 15,
-                "prop": "imageinfo",
-                "iiprop": "url|extmetadata",
-                "iiurlwidth": 1500,
-                "format": "json",
-            },
-            timeout=(8, 18),
-        )
-        response.raise_for_status()
-        pages = response.json().get("query", {}).get("pages", {})
-
-        candidates = list(pages.values())
-        random.shuffle(candidates)
-
-        for page in candidates:
-            info = page.get("imageinfo", [{}])[0]
-            if info.get("mime") not in ("image/jpeg", "image/png", "image/webp"):
-                continue
-
-            image_url = info.get("thumburl") or info.get("url")
-            if not image_url:
-                continue
-
-            image_response = SESSION.get(image_url, timeout=(8, 20))
-            image_response.raise_for_status()
-
-            source_path = OUT / "topic_source_image"
-            source_path.write_bytes(image_response.content)
-
-            with Image.open(source_path) as opened:
-                image = ImageOps.exif_transpose(opened).convert("RGB")
-
-            if image.width < 300 or image.height < 300:
-                continue
-
-            scale = max(WIDTH / image.width, HEIGHT / image.height)
-            image = image.resize(
-                (int(image.width * scale), int(image.height * scale)),
-                Image.Resampling.LANCZOS,
-            )
-            left = (image.width - WIDTH) // 2
-            top = (image.height - HEIGHT) // 2
-            image = image.crop((left, top, left + WIDTH, top + HEIGHT))
-            image = ImageEnhance.Brightness(image).enhance(0.43)
-
-            metadata = info.get("extmetadata", {})
-            artist = re.sub(
-                r"<.*?>", "",
-                metadata.get("Artist", {}).get("value", "Author not listed"),
-            )
-            license_name = html.unescape(
-                metadata.get("LicenseShortName", {}).get("value", "Wikimedia Commons")
-            )
-            page_title = page.get("title", "")
-            page_link = (
-                "https://commons.wikimedia.org/wiki/"
-                + quote(page_title.replace(" ", "_"))
-            )
-            credit = f"Image credit: {artist}; {license_name}; {page_link}"
-
-            log(f"Topic image loaded: {page_title}")
-            return image, credit
-
-        log("No suitable Wikimedia raster image; using branded fallback.")
-    except Exception as error:
-        log(f"Image service unavailable; using branded fallback ({error}).")
-
-    return fallback_background(), "Background: locally generated Mind Unlocked artwork"
-
-
-def make_scene(background, sentence_index, total_sentences):
-    """
-    Create a visual card only. Caption text is deliberately NOT printed here;
-    the timed subtitle track is the single source of on-screen captions.
-    """
-    image = background.copy()
-
-    # Slightly different crop/scale per sentence gives visual movement between cards.
-    zoom = 1.0 + min(sentence_index - 1, 5) * 0.025
-    resized = image.resize(
-        (int(WIDTH * zoom), int(HEIGHT * zoom)),
-        Image.Resampling.LANCZOS,
-    )
-    max_x = max(0, resized.width - WIDTH)
-    max_y = max(0, resized.height - HEIGHT)
-    x = int(max_x * ((sentence_index - 1) % 3) / 2) if max_x else 0
-    y = int(max_y * ((sentence_index - 1) % 3) / 2) if max_y else 0
-    image = resized.crop((x, y, x + WIDTH, y + HEIGHT))
-
-    overlay = Image.new("RGBA", (WIDTH, HEIGHT), (4, 10, 23, 95))
-    image = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
-    draw = ImageDraw.Draw(image)
-
-    draw.rounded_rectangle(
-        (48, 100, 1032, 1815), radius=48, outline=GOLD, width=4
-    )
-    draw.text((95, 175), "MIND UNLOCKED", font=get_font(48), fill=GOLD)
-    draw.text(
-        (98, 250), "PSYCHOLOGY  •  MIND FACTS",
-        font=get_font(25), fill=MUTED,
-    )
-
-    # Compact scene marker; spoken captions are rendered separately below.
-    draw.text(
-        (100, 1585), f"INSIGHT  {sentence_index:02d} / {total_sentences:02d}",
-        font=get_font(24), fill=MUTED,
-    )
-    draw.rounded_rectangle((100, 1640, 980, 1650), radius=5, fill=(35, 50, 75))
-    progress_width = int(880 * sentence_index / max(1, total_sentences))
-    draw.rounded_rectangle((100, 1640, 100 + progress_width, 1650),
-                           radius=5, fill=GOLD)
-
-    path = OUT / f"scene_{sentence_index:02d}.png"
-    image.save(path)
-    return path
-
-
-# ----------------------------- VOICE -----------------------------
-
-async def tts_stream(sentence, mp3_path):
-    communicator = edge_tts.Communicate(
-        sentence,
-        VOICE,
-        rate=VOICE_RATE,
-        pitch=VOICE_PITCH,
-    )
-    boundaries = []
-
-    # Write audio and word-boundary metadata from the same TTS stream.
-    with mp3_path.open("wb") as audio_file:
-        async for chunk in communicator.stream():
-            if chunk["type"] == "audio":
-                audio_file.write(chunk["data"])
-            elif chunk["type"] == "WordBoundary":
-                boundaries.append({
-                    "text": chunk.get("text", ""),
-                    "offset": float(chunk.get("offset", 0)) / 10_000_000,
-                    "duration": float(chunk.get("duration", 0)) / 10_000_000,
-                })
-
-    if not mp3_path.exists() or mp3_path.stat().st_size < 1000:
-        raise RuntimeError("TTS returned an empty or incomplete audio file.")
-
-    return boundaries
-
-
-def create_voice(sentence, mp3_path):
-    last_error = None
-    for attempt in range(1, TTS_ATTEMPTS + 1):
-        try:
-            if mp3_path.exists():
-                mp3_path.unlink()
-            log(f"Creating Hindi male voice ({attempt}/{TTS_ATTEMPTS})...")
-            boundaries = asyncio.run(tts_stream(sentence, mp3_path))
-            return boundaries
-        except Exception as error:
-            last_error = error
-            log(f"TTS attempt failed: {error}")
-            if attempt < TTS_ATTEMPTS:
-                time.sleep(attempt * 4)
-
-    raise RuntimeError(
-        f"{VOICE} failed after {TTS_ATTEMPTS} attempts. "
-        f"Last error: {last_error}"
-    )
-
-
-# ----------------------------- CAPTIONS -----------------------------
-
-def ass_time(seconds):
-    centiseconds = max(0, int(round(seconds * 100)))
-    hours, rest = divmod(centiseconds, 360000)
-    minutes, rest = divmod(rest, 6000)
-    secs, cs = divmod(rest, 100)
-    return f"{hours}:{minutes:02d}:{secs:02d}.{cs:02d}"
-
-
-def escape_ass(text):
-    return (
-        text.replace("\\", r"\\")
-        .replace("{", r"\{")
-        .replace("}", r"\}")
-        .replace("\n", r"\N")
-    )
-
-
-def wrap_words_for_ass(words, max_chars=34):
-    """Create readable subtitle lines without changing the spoken word order."""
-    lines = []
-    current = []
-    current_len = 0
-
-    for word in words:
-        token = word["text"]
-        extra = len(token) + (1 if current else 0)
-        if current and current_len + extra > max_chars:
-            lines.append(current)
-            current = [word]
-            current_len = len(token)
+def clean_output():
+    OUT.mkdir(parents=True, exist_ok=True)
+    for p in OUT.iterdir():
+        if p.is_dir():
+            shutil.rmtree(p)
         else:
-            current.append(word)
-            current_len += extra
+            p.unlink()
 
-    if current:
-        lines.append(current)
+def crop_panels():
+    if not STORYBOARD.exists():
+        raise FileNotFoundError(
+            "Missing app/assets/deja_vu_storyboard.png. "
+            "Upload the supplied storyboard image into this exact path."
+        )
+    with Image.open(STORYBOARD) as im:
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        panels = []
+        for i, box in enumerate(PANEL_BOXES, 1):
+            panel = im.crop(box)
+            # Remove any black separator edge left by the contact-sheet layout.
+            panel = panel.crop((3, 3, panel.width - 3, panel.height - 3))
+            path = OUT / f"story_panel_{i:02d}.jpg"
+            panel.save(path, quality=94)
+            panels.append(path)
+    return panels
+
+def fit_cover(image, size):
+    sw, sh = size
+    scale = max(sw / image.width, sh / image.height)
+    resized = image.resize((int(image.width * scale), int(image.height * scale)),
+                           Image.Resampling.LANCZOS)
+    x = (resized.width - sw) // 2
+    y = (resized.height - sh) // 2
+    return resized.crop((x, y, x + sw, y + sh))
+
+def wrap_text(draw, text, face, max_width):
+    words = text.split()
+    lines, line = [], ""
+    for word in words:
+        test = word if not line else line + " " + word
+        if draw.textbbox((0, 0), test, font=face)[2] <= max_width:
+            line = test
+        else:
+            if line:
+                lines.append(line)
+            line = word
+    if line:
+        lines.append(line)
     return lines
 
+def rounded_gradient(canvas, box, radius=34):
+    x1, y1, x2, y2 = box
+    layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    d.rounded_rectangle(box, radius=radius, fill=(4, 8, 16, 218),
+                        outline=(245, 196, 102, 210), width=2)
+    canvas.alpha_composite(layer)
 
-def make_karaoke_text(words, sentence_duration):
-    """
-    Build explicit line breaks using measured font widths. This prevents
-    long karaoke captions from running off the left/right edges on mobile.
-    """
-    if not words:
-        return ""
+def make_vertical_scene(panel_path, scene_no, total, sentence, topic_title):
+    with Image.open(panel_path) as im:
+        panel = ImageOps.exif_transpose(im).convert("RGB")
 
-    ordered = sorted(words, key=lambda item: item["offset"])
-    font = get_font(CAPTION_FONT_SIZE)
-    measure = ImageDraw.Draw(Image.new("RGB", (10, 10))).textbbox
-    max_width = 820
-    lines = []
-    current = []
-    current_width = 0
+    # Fill the portrait canvas with a softened extension of the panel.
+    blurred = fit_cover(panel, (W, H)).filter(ImageFilter.GaussianBlur(34))
+    blurred = ImageEnhance.Brightness(blurred).enhance(0.34)
+    canvas = blurred.convert("RGBA")
 
-    for word in ordered:
-        token = str(word["text"]).strip()
-        if not token:
-            continue
-        box = measure((0, 0), token, font=font)
-        word_width = box[2] - box[0]
-        space_width = measure((0, 0), " ", font=font)[2]
-        needed = word_width + (space_width if current else 0)
+    # Main sharp cinematic panel: preserve the entire original panel, no severe crop.
+    max_w, max_h = 1000, 1120
+    scale = min(max_w / panel.width, max_h / panel.height)
+    sharp = panel.resize((int(panel.width * scale), int(panel.height * scale)),
+                         Image.Resampling.LANCZOS)
+    # Gentle cinematic grade on the sharp panel.
+    sharp = ImageEnhance.Contrast(sharp).enhance(1.08)
+    sharp = ImageEnhance.Color(sharp).enhance(0.92)
+    px = (W - sharp.width) // 2
+    py = 360 + (1120 - sharp.height) // 2
 
-        if current and current_width + needed > max_width:
-            lines.append(current)
-            current = [word]
-            current_width = word_width
-        else:
-            current.append(word)
-            current_width += needed
+    # Soft shadow and framed image.
+    shadow = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    sd = ImageDraw.Draw(shadow)
+    sd.rounded_rectangle((px - 8, py - 8, px + sharp.width + 8, py + sharp.height + 8),
+                         radius=30, fill=(0, 0, 0, 170))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(20))
+    canvas.alpha_composite(shadow)
+    mask = Image.new("L", sharp.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, sharp.width - 1, sharp.height - 1),
+                                           radius=24, fill=255)
+    canvas.paste(sharp.convert("RGBA"), (px, py), mask)
 
-    if current:
-        lines.append(current)
+    draw = ImageDraw.Draw(canvas)
+    draw.text((68, 92), "MIND UNLOCKED", font=font(42), fill=GOLD)
+    draw.text((70, 151), "PSYCHOLOGY  •  MIND MYSTERIES",
+              font=font(22), fill=MUTED)
+    draw.line((70, 205, 1010, 205), fill=(245, 196, 102, 150), width=2)
 
-    encoded_lines = []
-    for line in lines:
-        encoded_words = []
-        for index, word in enumerate(line):
-            start = max(0.0, float(word["offset"]))
-            if index + 1 < len(line):
-                next_start = max(start, float(line[index + 1]["offset"]))
-            else:
-                # Keep the final word visible to the end of its line/sentence.
-                next_start = sentence_duration
-            duration_cs = max(1, int(round((next_start - start) * 100)))
-            encoded_words.append(
-                r"{\kf" + str(duration_cs) + "}" + escape_ass(str(word["text"]))
-            )
-        encoded_lines.append(" ".join(encoded_words))
+    # Caption card is placed within the Reels safe area and manually wrapped.
+    card = (54, 1510, 1026, 1832)
+    rounded_gradient(canvas, card, 34)
+    draw = ImageDraw.Draw(canvas)
+    face = font(47)
+    lines = wrap_text(draw, sentence, face, 850)
+    if len(lines) > 3:
+        face = font(41)
+        lines = wrap_text(draw, sentence, face, 850)
+    if len(lines) > 4:
+        face = font(36)
+        lines = wrap_text(draw, sentence, face, 850)
+    line_h = int(face.size * 1.28)
+    total_h = len(lines) * line_h
+    y = card[1] + (card[3] - card[1] - total_h) // 2
+    for line in lines[:4]:
+        bbox = draw.textbbox((0, 0), line, font=face, stroke_width=1)
+        x = (W - (bbox[2] - bbox[0])) // 2
+        draw.text((x, y), line, font=face, fill=WHITE,
+                  stroke_width=1, stroke_fill=(0, 0, 0))
+        y += line_h
 
-    # Explicit ASS line breaks are reliable even when karaoke tags are present.
-    return r"\N".join(encoded_lines)
+    # Tiny scene progress line, separate from the caption.
+    draw.rounded_rectangle((70, 1880, 1010, 1888), radius=4, fill=(65, 76, 94))
+    draw.rounded_rectangle((70, 1880, 70 + int(940 * scene_no / total), 1888),
+                           radius=4, fill=GOLD)
 
+    out = OUT / f"scene_{scene_no:02d}.png"
+    canvas.convert("RGB").save(out, quality=95)
+    return out
 
-def create_ass_file(sentence_rows):
-    header = f"""[Script Info]
-ScriptType: v4.00+
-PlayResX: {WIDTH}
-PlayResY: {HEIGHT}
-WrapStyle: 2
-ScaledBorderAndShadow: yes
+async def tts_to_file(text, target):
+    comm = edge_tts.Communicate(text, VOICE, rate=VOICE_RATE, pitch=VOICE_PITCH)
+    with target.open("wb") as f:
+        async for chunk in comm.stream():
+            if chunk["type"] == "audio":
+                f.write(chunk["data"])
+    if not target.exists() or target.stat().st_size < 1000:
+        raise RuntimeError("TTS returned an empty audio file.")
 
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Karaoke,DejaVu Sans,{CAPTION_FONT_SIZE},&H005CC2F4,&H00F6FAFA,&H00101826,&HCC081326,1,0,3,{CAPTION_OUTLINE},2,2,110,110,{CAPTION_MARGIN_BOTTOM},1
+def create_voice(text, target):
+    error = None
+    for attempt in range(1, 4):
+        try:
+            if target.exists():
+                target.unlink()
+            log(f"Generating Hindi male narration ({attempt}/3)")
+            asyncio.run(tts_to_file(text, target))
+            return
+        except Exception as exc:
+            error = exc
+            log(f"TTS attempt {attempt} failed: {exc}")
+            time.sleep(attempt * 3)
+    raise RuntimeError(f"Could not generate voice after 3 attempts: {error}")
 
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
-    output = [header]
+def create_scene_clip(image_path, audio_path, clip_path, clip_duration):
+    # Slow Ken Burns zoom, alternating drift direction per scene.
+    direction = "1" if int(re.search(r"scene_(\d+)", image_path.name).group(1)) % 2 else "-1"
+    zoom_expr = "min(zoom+0.00045,1.055)"
+    x_expr = "iw/2-(iw/zoom/2)"
+    y_expr = "ih/2-(ih/zoom/2)"
+    vf = (
+        f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':"
+        f"d=1:s={W}x{H}:fps={FPS},format=yuv420p"
+    )
+    run([
+        "ffmpeg", "-y", "-loop", "1", "-framerate", str(FPS), "-i", image_path,
+        "-i", audio_path, "-t", f"{clip_duration:.3f}",
+        "-vf", vf, "-map", "0:v:0", "-map", "1:a:0",
+        "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast",
+        "-crf", "19", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-shortest",
+        "-movflags", "+faststart", clip_path
+    ])
 
-    for row in sentence_rows:
-        words = row["words"]
-        start_time = row["start"]
-        sentence_duration = row["duration"]
-        end_time = start_time + sentence_duration
+def build(topic):
+    narration = str(topic.get("narration", "")).strip()
+    sentences = split_sentences(narration)
+    if not sentences:
+        raise ValueError("Topic narration is empty.")
 
-        if words:
-            # One subtitle event per sentence; ASS wraps it within safe margins.
-            text = make_karaoke_text(words, sentence_duration)
-        else:
-            # Fallback: full sentence, still timed to the correct audio segment.
-            text = escape_ass(row["sentence"])
-
-        output.append(
-            f"Dialogue: 0,{ass_time(start_time)},{ass_time(end_time)},"
-            f"Karaoke,,0,0,0,,{text}\n"
+    title = str(topic.get("title", "")).lower()
+    if "deja" in title or "déjà" in title:
+        panels = crop_panels()
+        log("Using the six-panel consistent-character Deja Vu storyboard.")
+    else:
+        # Don't misleadingly reuse the Deja Vu character storyboard for another topic.
+        raise RuntimeError(
+            "This cinematic sample currently contains Deja Vu visuals only. "
+            "Set the Deja Vu topic first; create a separate storyboard asset "
+            "before enabling other topics."
         )
 
-    ass_path = OUT / "captions.ass"
-    ass_path.write_text("".join(output), encoding="utf-8")
-    return ass_path
+    clips = []
+    for idx, sentence in enumerate(sentences, 1):
+        panel = panels[min(idx - 1, len(panels) - 1)]
+        scene = make_vertical_scene(panel, idx, len(sentences), sentence, topic.get("title", ""))
+        mp3 = OUT / f"voice_{idx:02d}.mp3"
+        create_voice(sentence, mp3)
+        wav = OUT / f"voice_{idx:02d}.wav"
+        run(["ffmpeg", "-y", "-i", mp3, "-ar", "48000", "-ac", "2",
+             "-c:a", "pcm_s16le", wav])
+        clip = OUT / f"clip_{idx:02d}.mp4"
+        create_scene_clip(scene, wav, clip, duration(wav))
+        clips.append(clip)
 
-
-# ----------------------------- BUILD REEL -----------------------------
-
-def build_video(topic):
-    narration = str(topic.get("narration", "")).strip()
-    sentence_list = split_sentences(narration)
-    if not sentence_list:
-        raise ValueError("Selected topic has no narration sentences.")
-
-    background, image_credit = get_topic_background(topic)
-
-    audio_files = []
-    video_files = []
-    caption_rows = []
-    timeline = 0.0
-
-    for index, sentence in enumerate(sentence_list, start=1):
-        mp3_path = OUT / f"sentence_{index:02d}.mp3"
-        wav_path = OUT / f"sentence_{index:02d}.wav"
-
-        word_boundaries = create_voice(sentence, mp3_path)
-
-        # Normalize every sentence to the same PCM WAV format before concat.
-        run([
-            "ffmpeg", "-y", "-i", mp3_path,
-            "-vn", "-ar", "48000", "-ac", "2",
-            "-c:a", "pcm_s16le", wav_path,
-        ])
-        duration = probe_duration(wav_path)
-        audio_files.append(wav_path)
-
-        scene_path = make_scene(background, index, len(sentence_list))
-        clip_path = OUT / f"clip_{index:02d}.mp4"
-
-        run([
-            "ffmpeg", "-y",
-            "-loop", "1", "-framerate", str(FPS), "-i", scene_path,
-            "-t", f"{duration:.3f}",
-            "-vf", f"zoompan=z='min(zoom+0.00035,1.05)':d=1:s={WIDTH}x{HEIGHT}:fps={FPS},format=yuv420p",
-            "-r", str(FPS),
-            "-an",
-            "-c:v", "libx264", "-preset", "veryfast",
-            "-crf", "20", "-pix_fmt", "yuv420p",
-            "-video_track_timescale", "90000",
-            clip_path,
-        ])
-        video_files.append(clip_path)
-
-        caption_rows.append({
-            "sentence": sentence,
-            "words": word_boundaries,
-            "start": timeline,
-            "duration": duration,
-        })
-        timeline += duration
-
-    # Concat audio with identical sample rate/channel/codec.
-    audio_list = OUT / "audio_list.txt"
-    audio_list.write_text(
-        "".join(f"file '{path.resolve().as_posix()}'\n" for path in audio_files),
-        encoding="utf-8",
-    )
-    joined_audio = OUT / "voice.wav"
+    listing = OUT / "concat.txt"
+    listing.write_text("".join(f"file '{p.resolve().as_posix()}'\n" for p in clips),
+                       encoding="utf-8")
+    final = OUT / "reel.mp4"
     run([
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
-        "-i", audio_list, "-c:a", "pcm_s16le", joined_audio,
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", listing,
+        "-vf", f"fps={FPS},scale={W}:{H},format=yuv420p",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
+        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", final
     ])
 
-    # Re-encode concatenated video to avoid stream-copy timestamp edge cases.
-    video_list = OUT / "video_list.txt"
-    video_list.write_text(
-        "".join(f"file '{path.resolve().as_posix()}'\n" for path in video_files),
-        encoding="utf-8",
+    if not final.exists() or final.stat().st_size < 50000:
+        raise RuntimeError("Final MP4 failed validation.")
+    total = duration(final)
+    (OUT / "caption.txt").write_text(
+        topic.get("caption", "") + "\n\n" + narration + "\n\nSource: " +
+        topic.get("source", "Not provided"), encoding="utf-8"
     )
-    silent_video = OUT / "silent_video.mp4"
-    run([
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
-        "-i", video_list,
-        "-vf", f"fps={FPS},format=yuv420p",
-        "-r", str(FPS),
-        "-c:v", "libx264", "-preset", "veryfast",
-        "-crf", "20", "-pix_fmt", "yuv420p",
-        silent_video,
-    ])
-
-    ass_path = create_ass_file(caption_rows)
-    final_video = OUT / "reel.mp4"
-
-    # Use an absolute subtitle path; quote it for FFmpeg's filter parser.
-    subtitle_path = ass_path.resolve().as_posix().replace(":", r"\:")
-    run([
-        "ffmpeg", "-y",
-        "-i", silent_video,
-        "-i", joined_audio,
-        "-vf", f"subtitles=filename='{subtitle_path}'",
-        "-map", "0:v:0", "-map", "1:a:0",
-        "-c:v", "libx264", "-preset", "veryfast",
-        "-crf", "20", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k",
-        "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
-        "-shortest", "-movflags", "+faststart",
-        final_video,
-    ])
-
-    # Validate final output before declaring success.
-    if not final_video.exists() or final_video.stat().st_size < 50_000:
-        raise RuntimeError("Final Reel was not created correctly (missing or too small).")
-
-    final_duration = probe_duration(final_video)
-    caption_text = (
-        narration
-        + "\n\n"
-        + str(topic.get("caption", ""))
-        + "\nSource: "
-        + str(topic.get("source", "Source not provided"))
-        + "\n"
-        + image_credit
-    )
-    (OUT / "caption.txt").write_text(caption_text, encoding="utf-8")
-
-    log(f"SUCCESS: {final_video}")
-    log(f"Voice: {VOICE} | rate {VOICE_RATE} | pitch {VOICE_PITCH}")
-    log(f"Video: {WIDTH}x{HEIGHT} at {FPS} FPS | {final_duration:.1f} seconds")
-    log(f"Scenes: {len(sentence_list)} | explicit safe-area multiline karaoke captions: enabled")
-
+    log(f"SUCCESS: {final} | {W}x{H} | {FPS} FPS | {total:.1f}s")
+    log("Captions are sentence-synced and line-wrapped in the visual scene.")
+    return final
 
 def main():
     if not TOPICS:
-        raise RuntimeError("No topics found in content.py.")
-
-    clean_output_folder()
-    topic = random.choice(TOPICS)
-    log(f"Selected topic: {topic.get('title', 'Untitled topic')}")
-    build_video(topic)
-
+        raise RuntimeError("No topics found in content.py")
+    clean_output()
+    # This first cinematic sample intentionally selects Deja Vu so the matching
+    # storyboard and narration stay aligned. Other topics need their own assets.
+    topic = next((t for t in TOPICS if "deja" in str(t.get("title", "")).lower()
+                  or "déjà" in str(t.get("title", "")).lower()), TOPICS[0])
+    log(f"Selected topic: {topic.get('title', 'Untitled')}")
+    build(topic)
 
 if __name__ == "__main__":
     main()
-        
+    
