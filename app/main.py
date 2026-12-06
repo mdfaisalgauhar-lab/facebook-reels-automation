@@ -28,8 +28,8 @@ OUT = BASE / "output"
 STORYBOARD = ASSETS / "deja_vu_storyboard.png"
 
 W, H, FPS = 1080, 1920, 30
-VOICE = "hi-IN-MadhurNeural"
-VOICE_RATE = "-4%"
+VOICE = "hi-IN-SwaraNeural"
+VOICE_RATE = "-2%"
 VOICE_PITCH = "+0Hz"
 GOLD = (245, 196, 102)
 WHITE = (250, 248, 242)
@@ -236,26 +236,23 @@ def create_voice(text, target):
             time.sleep(attempt * 3)
     raise RuntimeError(f"Could not generate voice after 3 attempts: {error}")
 
-def create_scene_clip(image_path, audio_path, clip_path, clip_duration):
-    # Slow Ken Burns zoom, alternating drift direction per scene.
-    direction = "1" if int(re.search(r"scene_(\d+)", image_path.name).group(1)) % 2 else "-1"
-    # A visible but restrained Ken Burns push-in on every short scene.
-    # Resetting per scene keeps the motion continuous without an abrupt jump.
-    zoom_expr = "min(zoom+0.00042,1.085)"
-    x_expr = f"iw/2-(iw/zoom/2)+({direction})*iw*0.024*sin(on/210)"
-    y_expr = "ih/2-(ih/zoom/2)+ih*0.016*sin(on/260)"
+def create_scene_clip(image_path, clip_path, clip_duration):
+    # Stronger continuous Ken Burns movement; subtitles are added after transitions.
+    scene_no = int(re.search(r"scene_(\\d+)", image_path.name).group(1))
+    direction = "1" if scene_no % 2 else "-1"
+    zoom_expr = "min(zoom+0.00055,1.12)"
+    x_expr = f"iw/2-(iw/zoom/2)+({direction})*iw*0.025*sin(on/180)"
+    y_expr = "ih/2-(ih/zoom/2)+ih*0.014*sin(on/230)"
     vf = (
         f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':"
         f"d=1:s={W}x{H}:fps={FPS},format=yuv420p"
     )
     run([
         "ffmpeg", "-y", "-loop", "1", "-framerate", str(FPS), "-i", image_path,
-        "-i", audio_path, "-t", f"{clip_duration:.3f}",
-        "-vf", vf, "-map", "0:v:0", "-map", "1:a:0",
-        "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast",
-        "-crf", "19", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-shortest",
-        "-movflags", "+faststart", clip_path
+        "-t", f"{clip_duration:.3f}", "-vf", vf, "-an",
+        "-r", str(FPS), "-c:v", "libx264", "-preset", "medium",
+        "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        clip_path
     ])
 
 def build(topic):
@@ -276,28 +273,45 @@ def build(topic):
             "before enabling other topics."
         )
 
+    # Generate one continuous narration track. Sentence-by-sentence TTS resets
+    # prosody and creates unnatural pitch/rhythm, so do not synthesize fragments.
+    narration_audio = OUT / "narration.mp3"
+    create_voice(narration, narration_audio)
+    total_audio = duration(narration_audio)
+
+    # Estimate sentence display windows by word count while preserving one
+    # uninterrupted voice track. Small overlap allowance keeps video duration aligned.
+    word_counts = [max(1, len(s.split())) for s in sentences]
+    total_words = sum(word_counts)
+    overlap = 0.30
+    extra = overlap * max(0, len(sentences) - 1)
+    scene_durations = [
+        total_audio * count / total_words + extra / max(1, len(sentences))
+        for count in word_counts
+    ]
+
     clips = []
     caption_overlays = []
     for idx, sentence in enumerate(sentences, 1):
         panel = panels[min(idx - 1, len(panels) - 1)]
         scene = make_vertical_scene(panel, idx, len(sentences), sentence, topic.get("title", ""))
         caption_overlays.append(create_caption_overlay(sentence, idx))
-        mp3 = OUT / f"voice_{idx:02d}.mp3"
-        create_voice(sentence, mp3)
-        wav = OUT / f"voice_{idx:02d}.wav"
-        run(["ffmpeg", "-y", "-i", mp3, "-ar", "48000", "-ac", "2",
-             "-c:a", "pcm_s16le", wav])
         clip = OUT / f"clip_{idx:02d}.mp4"
-        create_scene_clip(scene, wav, clip, duration(wav))
+        create_scene_clip(scene, clip, scene_durations[idx - 1])
         clips.append(clip)
 
-    # Join scenes with short video and audio crossfades instead of abrupt cuts.
+    # Build video-only crossfades. Narration remains a single continuous track,
+    # avoiding clipped syllables and robotic cadence caused by audio crossfades.
     final = OUT / "reel.mp4"
-    overlap = 0.45
-    clip_durations = [duration(OUT / f"voice_{i:02d}.wav")
-                      for i in range(1, len(clips) + 1)]
-    # Create an original, quiet ambient bed locally with FFmpeg (no copyrighted track).
-    total_audio = sum(clip_durations) - overlap * max(0, len(clips) - 1)
+    clip_durations = [duration(p) for p in clips]
+    cmd = ["ffmpeg", "-y"]
+    for clip in clips:
+        cmd += ["-i", clip]
+
+    narration_input = len(clips)
+    cmd += ["-i", narration_audio]
+
+    # A very quiet original ambient bed; narration is never crossfaded or chopped.
     music = OUT / "ambient_bed.wav"
     music_expr = (
         "aevalsrc=0.020*sin(2*PI*110*t)+0.014*sin(2*PI*164.81*t)+"
@@ -305,16 +319,13 @@ def build(topic):
     )
     run([
         "ffmpeg", "-y", "-f", "lavfi", "-i", music_expr,
-        "-af", f"lowpass=f=900,afade=t=in:st=0:d=1.2,"
-              f"afade=t=out:st={max(0.0, total_audio - 1.5):.3f}:d=1.5,volume=0.55",
+        "-af", f"lowpass=f=700,afade=t=in:st=0:d=1.2,"
+              f"afade=t=out:st={max(0.0, total_audio - 1.5):.3f}:d=1.5,volume=0.35",
         "-c:a", "pcm_s16le", music
     ])
-
-    cmd = ["ffmpeg", "-y"]
-    for clip in clips:
-        cmd += ["-i", clip]
-    music_input = len(clips)
+    music_input = narration_input + 1
     cmd += ["-i", music]
+
     graph = []
     for i in range(len(clips)):
         graph.append(
@@ -322,64 +333,44 @@ def build(topic):
         )
     if len(clips) == 1:
         graph.append("[v0]null[vbase]")
-        graph.append(
-            f"[0:a][{music_input}:a]amix=inputs=2:duration=first:"
-            "weights='1 0.16':normalize=0,alimiter=limit=0.95[aout]"
-        )
+        caption_switches = []
     else:
         cumulative = clip_durations[0]
         previous = "v0"
-        audio_previous = "0:a"
+        caption_switches = []
         for i in range(1, len(clips)):
             offset = max(0.0, cumulative - overlap * i)
+            switch = max(0.0, cumulative - overlap * i + overlap / 2)
+            caption_switches.append(switch)
             next_video = f"vx{i}"
-            next_audio = f"ax{i}"
             graph.append(
                 f"[{previous}][v{i}]xfade=transition=fade:duration={overlap}:"
                 f"offset={offset:.3f}[{next_video}]"
             )
-            graph.append(
-                f"[{audio_previous}][{i}:a]acrossfade=d={overlap}:c1=tri:c2=tri[{next_audio}]"
-            )
             previous = next_video
-            audio_previous = next_audio
             cumulative += clip_durations[i]
         graph.append(f"[{previous}]null[vbase]")
-        graph.append(
-            f"[{audio_previous}][{music_input}:a]amix=inputs=2:duration=first:"
-            "weights='1 0.16':normalize=0,alimiter=limit=0.95[aout]"
-        )
-    # Switch captions at the midpoint of each visual crossfade.
-    # This ensures only one caption is visible at any instant.
-    caption_switches = []
-    elapsed = 0.0
-    for i, clip_len in enumerate(clip_durations[:-1]):
-        elapsed += clip_len
-        caption_switches.append(max(0.0, elapsed - overlap * (i + 1) + overlap / 2))
 
+    # Captions are composited once, after the scene crossfade, so text never
+    # doubles or ghosts during a transition.
     for overlay_path in caption_overlays:
         cmd += ["-loop", "1", "-framerate", str(FPS), "-i", overlay_path]
     video_label = "vbase"
-    for i, switch in enumerate(caption_switches):
-        start = 0.0 if i == 0 else caption_switches[i - 1]
-        end = switch
-        next_label = f"vsub{i}"
+    caption_edges = [0.0] + caption_switches + [total_audio + 0.1]
+    for i, overlay_path in enumerate(caption_overlays):
         input_index = music_input + 1 + i
+        next_label = f"vcaption{i}"
         graph.append(
             f"[{video_label}][{input_index}:v]overlay=0:0:"
-            f"enable='between(t,{start:.3f},{end:.3f})':eof_action=pass"
-            f"[{next_label}]"
+            f"enable='between(t,{caption_edges[i]:.3f},{caption_edges[i+1]:.3f})':"
+            f"eof_action=pass[{next_label}]"
         )
         video_label = next_label
-    final_start = caption_switches[-1] if caption_switches else 0.0
-    final_input = music_input + len(caption_overlays)
-    if caption_overlays:
-        graph.append(
-            f"[{video_label}][{final_input}:v]overlay=0:0:"
-            f"enable='gte(t,{final_start:.3f})':eof_action=pass[vout]"
-        )
-    else:
-        graph.append("[vbase]null[vout]")
+    graph.append(
+        f"[{narration_input}:a][{music_input}:a]amix=inputs=2:duration=first:"
+        "weights='1 0.10':normalize=0,alimiter=limit=0.95[aout]"
+    )
+    graph.append(f"[{video_label}]null[vout]")
 
     cmd += [
         "-filter_complex", ";".join(graph),
@@ -399,7 +390,7 @@ def build(topic):
         topic.get("source", "Not provided"), encoding="utf-8"
     )
     log(f"SUCCESS: {final} | {W}x{H} | {FPS} FPS | {total:.1f}s")
-    log("Captions are independently composited after transitions to prevent ghosting.")
+    log("Continuous Hindi narration; captions composited after video transitions.")
     return final
 
 def main():
