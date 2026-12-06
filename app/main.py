@@ -227,7 +227,7 @@ def create_voice(text, target):
         try:
             if target.exists():
                 target.unlink()
-            log(f"Generating Hindi male narration ({attempt}/3)")
+            log(f"Generating continuous Hindi narration with {VOICE} ({attempt}/3)")
             asyncio.run(tts_to_file(text, target))
             return
         except Exception as exc:
@@ -238,7 +238,7 @@ def create_voice(text, target):
 
 def create_scene_clip(image_path, clip_path, clip_duration):
     # Stronger continuous Ken Burns movement; subtitles are added after transitions.
-    scene_no = int(re.search(r"scene_(\\d+)", image_path.name).group(1))
+    scene_no = int(re.search(r"scene_(\d+)", image_path.name).group(1))
     direction = "1" if scene_no % 2 else "-1"
     zoom_expr = "min(zoom+0.00055,1.12)"
     x_expr = f"iw/2-(iw/zoom/2)+({direction})*iw*0.025*sin(on/180)"
