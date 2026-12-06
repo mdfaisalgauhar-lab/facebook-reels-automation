@@ -232,9 +232,10 @@ def create_voice(text, target):
 def create_scene_clip(image_path, audio_path, clip_path, clip_duration):
     # Slow Ken Burns zoom, alternating drift direction per scene.
     direction = "1" if int(re.search(r"scene_(\d+)", image_path.name).group(1)) % 2 else "-1"
-    zoom_expr = "min(zoom+0.00045,1.055)"
-    x_expr = "iw/2-(iw/zoom/2)"
-    y_expr = "ih/2-(ih/zoom/2)"
+    zoom_expr = "min(zoom+0.00028,1.045)"
+    # Very gentle alternating horizontal drift prevents the still-image feel.
+    x_expr = f"iw/2-(iw/zoom/2)+({direction})*iw*0.012*sin(on/150)"
+    y_expr = "ih/2-(ih/zoom/2)+ih*0.006*sin(on/190)"
     vf = (
         f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':"
         f"d=1:s={W}x{H}:fps={FPS},format=yuv420p"
@@ -280,16 +281,51 @@ def build(topic):
         create_scene_clip(scene, wav, clip, duration(wav))
         clips.append(clip)
 
-    listing = OUT / "concat.txt"
-    listing.write_text("".join(f"file '{p.resolve().as_posix()}'\n" for p in clips),
-                       encoding="utf-8")
+    # Join scenes with short video and audio crossfades instead of abrupt cuts.
     final = OUT / "reel.mp4"
-    run([
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", listing,
-        "-vf", f"fps={FPS},scale={W}:{H},format=yuv420p",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
-        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", final
-    ])
+    overlap = 0.45
+    clip_durations = [duration(OUT / f"voice_{i:02d}.wav")
+                      for i in range(1, len(clips) + 1)]
+    cmd = ["ffmpeg", "-y"]
+    for clip in clips:
+        cmd += ["-i", clip]
+    graph = []
+    for i in range(len(clips)):
+        graph.append(
+            f"[{i}:v]fps={FPS},scale={W}:{H}:flags=lanczos,setsar=1,format=yuv420p[v{i}]"
+        )
+    if len(clips) == 1:
+        graph.append("[v0]null[vout]")
+        graph.append("[0:a]anull[aout]")
+    else:
+        cumulative = clip_durations[0]
+        previous = "v0"
+        audio_previous = "0:a"
+        for i in range(1, len(clips)):
+            offset = max(0.0, cumulative - overlap * i)
+            next_video = f"vx{i}"
+            next_audio = f"ax{i}"
+            graph.append(
+                f"[{previous}][v{i}]xfade=transition=fade:duration={overlap}:"
+                f"offset={offset:.3f}[{next_video}]"
+            )
+            graph.append(
+                f"[{audio_previous}][{i}:a]acrossfade=d={overlap}:c1=tri:c2=tri[{next_audio}]"
+            )
+            previous = next_video
+            audio_previous = next_audio
+            cumulative += clip_durations[i]
+        graph.append(f"[{previous}]null[vout]")
+        graph.append(f"[{audio_previous}]anull[aout]")
+    cmd += [
+        "-filter_complex", ";".join(graph),
+        "-map", "[vout]", "-map", "[aout]",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+        "-pix_fmt", "yuv420p", "-r", str(FPS),
+        "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart", final
+    ]
+    run(cmd)
 
     if not final.exists() or final.stat().st_size < 50000:
         raise RuntimeError("Final MP4 failed validation.")
