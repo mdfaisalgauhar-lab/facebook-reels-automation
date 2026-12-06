@@ -38,6 +38,8 @@ MUTED = (193, 205, 219)
 DARK = (5, 10, 20)
 
 FONT_PATHS = [
+    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
 ]
@@ -62,7 +64,7 @@ def run(cmd):
 def font(size):
     for p in FONT_PATHS:
         if Path(p).exists():
-            return ImageFont.truetype(p, size)
+            return ImageFont.truetype(p, size, layout_engine=ImageFont.Layout.RAQM)
     return ImageFont.load_default()
 
 def split_sentences(text):
