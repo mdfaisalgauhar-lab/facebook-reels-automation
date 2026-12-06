@@ -136,6 +136,34 @@ def rounded_gradient(canvas, box, radius=34):
                         outline=(245, 196, 102, 210), width=2)
     canvas.alpha_composite(layer)
 
+def create_caption_overlay(sentence, scene_no):
+    """Create a transparent caption layer, composited after all scene transitions."""
+    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    card = (54, 1510, 1026, 1832)
+    rounded_gradient(overlay, card, 34)
+    draw = ImageDraw.Draw(overlay)
+    face = font(47)
+    lines = wrap_text(draw, sentence, face, 850)
+    if len(lines) > 3:
+        face = font(41)
+        lines = wrap_text(draw, sentence, face, 850)
+    if len(lines) > 4:
+        face = font(36)
+        lines = wrap_text(draw, sentence, face, 850)
+    line_h = int(face.size * 1.28)
+    total_h = len(lines[:4]) * line_h
+    y = card[1] + (card[3] - card[1] - total_h) // 2
+    for line in lines[:4]:
+        bbox = draw.textbbox((0, 0), line, font=face, stroke_width=1)
+        x = (W - (bbox[2] - bbox[0])) // 2
+        draw.text((x, y), line, font=face, fill=WHITE,
+                  stroke_width=1, stroke_fill=(0, 0, 0))
+        y += line_h
+    path = OUT / f"caption_{scene_no:02d}.png"
+    overlay.save(path)
+    return path
+
+
 def make_vertical_scene(panel_path, scene_no, total, sentence, topic_title):
     with Image.open(panel_path) as im:
         panel = ImageOps.exif_transpose(im).convert("RGB")
@@ -174,28 +202,7 @@ def make_vertical_scene(panel_path, scene_no, total, sentence, topic_title):
               font=font(22), fill=MUTED)
     draw.line((70, 205, 1010, 205), fill=(245, 196, 102, 150), width=2)
 
-    # Caption card is placed within the Reels safe area and manually wrapped.
-    card = (54, 1510, 1026, 1832)
-    rounded_gradient(canvas, card, 34)
-    draw = ImageDraw.Draw(canvas)
-    face = font(47)
-    lines = wrap_text(draw, sentence, face, 850)
-    if len(lines) > 3:
-        face = font(41)
-        lines = wrap_text(draw, sentence, face, 850)
-    if len(lines) > 4:
-        face = font(36)
-        lines = wrap_text(draw, sentence, face, 850)
-    line_h = int(face.size * 1.28)
-    total_h = len(lines) * line_h
-    y = card[1] + (card[3] - card[1] - total_h) // 2
-    for line in lines[:4]:
-        bbox = draw.textbbox((0, 0), line, font=face, stroke_width=1)
-        x = (W - (bbox[2] - bbox[0])) // 2
-        draw.text((x, y), line, font=face, fill=WHITE,
-                  stroke_width=1, stroke_fill=(0, 0, 0))
-        y += line_h
-
+    # Captions are composited only after scene crossfades, preventing double-text ghosting.
     # Tiny scene progress line, separate from the caption.
     draw.rounded_rectangle((70, 1880, 1010, 1888), radius=4, fill=(65, 76, 94))
     draw.rounded_rectangle((70, 1880, 70 + int(940 * scene_no / total), 1888),
@@ -269,9 +276,11 @@ def build(topic):
         )
 
     clips = []
+    caption_overlays = []
     for idx, sentence in enumerate(sentences, 1):
         panel = panels[min(idx - 1, len(panels) - 1)]
         scene = make_vertical_scene(panel, idx, len(sentences), sentence, topic.get("title", ""))
+        caption_overlays.append(create_caption_overlay(sentence, idx))
         mp3 = OUT / f"voice_{idx:02d}.mp3"
         create_voice(sentence, mp3)
         wav = OUT / f"voice_{idx:02d}.wav"
@@ -311,7 +320,7 @@ def build(topic):
             f"[{i}:v]fps={FPS},scale={W}:{H}:flags=lanczos,setsar=1,format=yuv420p[v{i}]"
         )
     if len(clips) == 1:
-        graph.append("[v0]null[vout]")
+        graph.append("[v0]null[vbase]")
         graph.append(
             f"[0:a][{music_input}:a]amix=inputs=2:duration=first:"
             "weights='1 0.16':normalize=0,alimiter=limit=0.95[aout]"
@@ -334,11 +343,43 @@ def build(topic):
             previous = next_video
             audio_previous = next_audio
             cumulative += clip_durations[i]
-        graph.append(f"[{previous}]null[vout]")
+        graph.append(f"[{previous}]null[vbase]")
         graph.append(
             f"[{audio_previous}][{music_input}:a]amix=inputs=2:duration=first:"
             "weights='1 0.16':normalize=0,alimiter=limit=0.95[aout]"
         )
+    # Switch captions at the midpoint of each visual crossfade.
+    # This ensures only one caption is visible at any instant.
+    caption_switches = []
+    elapsed = 0.0
+    for i, clip_len in enumerate(clip_durations[:-1]):
+        elapsed += clip_len
+        caption_switches.append(max(0.0, elapsed - overlap * (i + 1) + overlap / 2))
+
+    for overlay_path in caption_overlays:
+        cmd += ["-loop", "1", "-framerate", str(FPS), "-i", overlay_path]
+    video_label = "vbase"
+    for i, switch in enumerate(caption_switches):
+        start = 0.0 if i == 0 else caption_switches[i - 1]
+        end = switch
+        next_label = f"vsub{i}"
+        input_index = music_input + 1 + i
+        graph.append(
+            f"[{video_label}][{input_index}:v]overlay=0:0:"
+            f"enable='between(t,{start:.3f},{end:.3f})':eof_action=pass"
+            f"[{next_label}]"
+        )
+        video_label = next_label
+    final_start = caption_switches[-1] if caption_switches else 0.0
+    final_input = music_input + len(caption_overlays)
+    if caption_overlays:
+        graph.append(
+            f"[{video_label}][{final_input}:v]overlay=0:0:"
+            f"enable='gte(t,{final_start:.3f})':eof_action=pass[vout]"
+        )
+    else:
+        graph.append("[vbase]null[vout]")
+
     cmd += [
         "-filter_complex", ";".join(graph),
         "-map", "[vout]", "-map", "[aout]",
@@ -357,7 +398,7 @@ def build(topic):
         topic.get("source", "Not provided"), encoding="utf-8"
     )
     log(f"SUCCESS: {final} | {W}x{H} | {FPS} FPS | {total:.1f}s")
-    log("Captions are sentence-synced and line-wrapped in the visual scene.")
+    log("Captions are independently composited after transitions to prevent ghosting.")
     return final
 
 def main():
