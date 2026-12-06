@@ -52,9 +52,9 @@ WHITE = (250, 250, 246)
 MUTED = (160, 178, 205)
 
 # Keep captions away from Reels UI overlays at the top and bottom.
-CAPTION_FONT_SIZE = 58
-CAPTION_MAX_WIDTH = 850
-CAPTION_MARGIN_BOTTOM = 430
+CAPTION_FONT_SIZE = 50
+CAPTION_MAX_WIDTH = 820
+CAPTION_MARGIN_BOTTOM = 520
 CAPTION_OUTLINE = 4
 
 FONT_CANDIDATES = (
@@ -127,10 +127,12 @@ def fallback_background():
     draw.ellipse((640, 240, 1240, 840), outline=(24, 42, 72), width=12)
     draw.ellipse((-360, 1080, 500, 1940), outline=(34, 55, 90), width=20)
     draw.ellipse((-240, 1190, 400, 1830), outline=(24, 42, 72), width=12)
-    draw.rounded_rectangle(
-        (95, 430, 985, 1480), radius=72,
-        fill=(13, 27, 49), outline=(29, 48, 78), width=4,
-    )
+    # A restrained central visual motif instead of a blank panel.
+    draw.ellipse((250, 560, 830, 1140), outline=(42, 67, 105), width=10)
+    draw.ellipse((330, 640, 750, 1060), outline=(30, 50, 82), width=7)
+    draw.ellipse((430, 740, 650, 960), fill=(18, 35, 61), outline=(GOLD), width=3)
+    draw.line((470, 850, 610, 850), fill=GOLD, width=5)
+    draw.line((540, 780, 540, 920), fill=GOLD, width=5)
     return image
 
 
@@ -250,15 +252,15 @@ def make_scene(background, sentence_index, total_sentences):
         font=get_font(25), fill=MUTED,
     )
 
-    # Small progress marker, not a duplicate caption.
-    draw.rounded_rectangle(
-        (100, 1640, 980, 1652), radius=6, fill=(35, 50, 75)
+    # Compact scene marker; spoken captions are rendered separately below.
+    draw.text(
+        (100, 1585), f"INSIGHT  {sentence_index:02d} / {total_sentences:02d}",
+        font=get_font(24), fill=MUTED,
     )
+    draw.rounded_rectangle((100, 1640, 980, 1650), radius=5, fill=(35, 50, 75))
     progress_width = int(880 * sentence_index / max(1, total_sentences))
-    draw.rounded_rectangle(
-        (100, 1640, 100 + progress_width, 1652),
-        radius=6, fill=GOLD,
-    )
+    draw.rounded_rectangle((100, 1640, 100 + progress_width, 1650),
+                           radius=5, fill=GOLD)
 
     path = OUT / f"scene_{sentence_index:02d}.png"
     image.save(path)
@@ -358,30 +360,58 @@ def wrap_words_for_ass(words, max_chars=34):
 
 def make_karaoke_text(words, sentence_duration):
     """
-    ASS karaoke durations are built from actual Edge TTS word offsets.
-    The gap before the next word remains assigned to the current word, so
-    highlights follow the spoken timing rather than a guessed equal duration.
+    Build explicit line breaks using measured font widths. This prevents
+    long karaoke captions from running off the left/right edges on mobile.
     """
     if not words:
         return ""
 
     ordered = sorted(words, key=lambda item: item["offset"])
-    tags = []
+    font = get_font(CAPTION_FONT_SIZE)
+    measure = ImageDraw.Draw(Image.new("RGB", (10, 10))).textbbox
+    max_width = 820
+    lines = []
+    current = []
+    current_width = 0
 
-    for index, word in enumerate(ordered):
-        start = max(0.0, word["offset"])
-        if index + 1 < len(ordered):
-            next_start = max(start, ordered[index + 1]["offset"])
-            span = next_start - start
+    for word in ordered:
+        token = str(word["text"]).strip()
+        if not token:
+            continue
+        box = measure((0, 0), token, font=font)
+        word_width = box[2] - box[0]
+        space_width = measure((0, 0), " ", font=font)[2]
+        needed = word_width + (space_width if current else 0)
+
+        if current and current_width + needed > max_width:
+            lines.append(current)
+            current = [word]
+            current_width = word_width
         else:
-            span = max(0.05, sentence_duration - start)
+            current.append(word)
+            current_width += needed
 
-        duration_cs = max(1, int(round(span * 100)))
-        tags.append(
-            r"{\kf" + str(duration_cs) + "}" + escape_ass(word["text"])
-        )
+    if current:
+        lines.append(current)
 
-    return " ".join(tags)
+    encoded_lines = []
+    for line in lines:
+        encoded_words = []
+        for index, word in enumerate(line):
+            start = max(0.0, float(word["offset"]))
+            if index + 1 < len(line):
+                next_start = max(start, float(line[index + 1]["offset"]))
+            else:
+                # Keep the final word visible to the end of its line/sentence.
+                next_start = sentence_duration
+            duration_cs = max(1, int(round((next_start - start) * 100)))
+            encoded_words.append(
+                r"{\kf" + str(duration_cs) + "}" + escape_ass(str(word["text"]))
+            )
+        encoded_lines.append(" ".join(encoded_words))
+
+    # Explicit ASS line breaks are reliable even when karaoke tags are present.
+    return r"\N".join(encoded_lines)
 
 
 def create_ass_file(sentence_rows):
@@ -394,7 +424,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Karaoke,DejaVu Sans,{CAPTION_FONT_SIZE},&H005CC2F4,&H00F6FAFA,&H00101826,&HAA0A1226,1,0,1,{CAPTION_OUTLINE},2,2,100,100,{CAPTION_MARGIN_BOTTOM},1
+Style: Karaoke,DejaVu Sans,{CAPTION_FONT_SIZE},&H005CC2F4,&H00F6FAFA,&H00101826,&HCC081326,1,0,3,{CAPTION_OUTLINE},2,2,110,110,{CAPTION_MARGIN_BOTTOM},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -546,7 +576,7 @@ def build_video(topic):
     log(f"SUCCESS: {final_video}")
     log(f"Voice: {VOICE} | rate {VOICE_RATE} | pitch {VOICE_PITCH}")
     log(f"Video: {WIDTH}x{HEIGHT} at {FPS} FPS | {final_duration:.1f} seconds")
-    log(f"Scenes: {len(sentence_list)} | word-boundary captions: enabled")
+    log(f"Scenes: {len(sentence_list)} | explicit safe-area multiline karaoke captions: enabled")
 
 
 def main():
@@ -561,4 +591,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-            
+        
